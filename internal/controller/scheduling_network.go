@@ -152,7 +152,7 @@ func applySchedulingSpec(ws *cremav1alpha1.GPUWorkspace, pod *corev1.Pod) {
 		if sched.QueueName != "" {
 			pod.Labels[labelKAIQueue] = sched.QueueName
 		}
-		if gangExplicit {
+		if gangActive {
 			pod.Labels[labelKAIPodGroupName] = podGroupName
 			pod.Annotations[annotationKAIPodGroupMinMember] = strconv.Itoa(int(minMember))
 		}

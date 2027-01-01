@@ -50,7 +50,7 @@ The controller owns **desired state**; the node agent captures **filesystem stat
 
 - **Rootfs state** lives in incremental OCI images (file-level diffs, including `.wh.*` whiteouts for deleted files).
 - **Persistent data** stays on PVCs and is not included in rootfs snapshots.
-- **Stop/start restarts processes**; it persists the filesystem environment, not RAM, running processes, or CUDA contexts.
+- **Stop/start restarts processes by default** (`Filesystem` mode persists the filesystem environment, not RAM or CUDA contexts); opt-in `spec.checkpoint.mode: CUDACheckpoint | Auto` integrates NVIDIA `cuda-checkpoint` + CRIU for process/GPU state checkpointing where available on GPU nodes.
 
 ## Install with Helm
 

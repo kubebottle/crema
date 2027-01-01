@@ -226,6 +226,17 @@ var _ = Describe("Scheduling, Gang Multi-Replica & RDMA/IB", func() {
 		Expect(vPod.Spec.SchedulerName).To(Equal("volcano"))
 		Expect(vPod.Annotations).To(HaveKeyWithValue(annotationVolcanoQueueName, "default-vc"))
 		Expect(vPod.Annotations).To(HaveKeyWithValue(annotationVolcanoGroupName, "volcano-job"))
+
+		// Multi-replica KAI workspace without explicit Gang block should also get gang labels.
+		kaiImplicitWS := kaiWS.DeepCopy()
+		kaiImplicitWS.Name = "kai-implicit"
+		kaiImplicitWS.Spec.Scheduling = &cremav1alpha1.WorkspaceSchedulingSpec{
+			Backend:   cremav1alpha1.SchedulingBackendKAI,
+			QueueName: "research-q",
+		}
+		kaiImplicitPod := BuildWorkspacePodForRank(kaiImplicitWS, "img:v1", "hash789", "", 0)
+		Expect(kaiImplicitPod.Labels).To(HaveKeyWithValue(labelKAIPodGroupName, "kai-implicit"))
+		Expect(kaiImplicitPod.Annotations).To(HaveKeyWithValue(annotationKAIPodGroupMinMember, "2"))
 	})
 
 	It("creates headless service and indexed Pods for multi-replica workspace and deletes all on Captured", func() {

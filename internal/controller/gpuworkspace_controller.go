@@ -442,8 +442,10 @@ func (r *GPUWorkspaceReconciler) reconcileActiveSnapshot(
 	case cremav1alpha1.SnapshotPhaseCaptured:
 		// Two-phase commit: once the delta is durably staged on disk, delete all replica Pods
 		// immediately to release GPUs and gang queue quota while Phase 2 finishes publishing.
+		baseChainChanged := false
 		if ws.Status.BaseChainID == "" && snap.Status.BaseChainID != "" {
 			ws.Status.BaseChainID = snap.Status.BaseChainID
+			baseChainChanged = true
 		}
 		deletedAny := false
 		for _, p := range pods {
@@ -458,10 +460,12 @@ func (r *GPUWorkspaceReconciler) reconcileActiveSnapshot(
 			r.recordEvent(ws, corev1.EventTypeNormal, "PodReleasedAfterCapture",
 				fmt.Sprintf("released %d workspace Pod(s) after local delta capture; publishing %s", len(pods), snap.Name))
 		}
+		quotaChanged := false
 		if desiredState(ws) == cremav1alpha1.StateStopped && (deletedAny || len(pods) == 0) {
+			quotaChanged = ws.Status.QuotaState != cremav1alpha1.QuotaStateReleased
 			r.markQuotaReleased(ws, fmt.Sprintf("released gang/workspace quota after capture %s", snap.Name))
 		}
-		if deletedAny || (desiredState(ws) == cremav1alpha1.StateStopped && ws.Status.QuotaState == cremav1alpha1.QuotaStateReleased) {
+		if deletedAny || baseChainChanged || quotaChanged {
 			return ctrl.Result{}, r.Status().Update(ctx, ws)
 		}
 		return ctrl.Result{}, nil
