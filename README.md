@@ -29,11 +29,11 @@ Inspired by [gpu-docker-api](https://github.com/mayooot/gpu-docker-api), redesig
 
 ![crema architecture: the controller reconciles Kubernetes resources, the node agent commits rootfs changes to an OCI registry, and containerd restores images while PVC data remains separate.](assets/architecture.svg)
 
-The controller owns **desired state**; the node agent captures **filesystem state**. Before deleting a workspace Pod during `suspend: true`, `crema-agent` freezes the container via `containerd`, extracts only the writable delta layer, compresses it with `zstd`, and publishes an immutable OCI image (`@sha256:...`). When resumed (`suspend: false`), `kubelet` pulls the saved image and starts a fresh Pod with soft node affinity toward the previous node.
+The controller owns **desired state**; the node agent captures **filesystem state** asynchronously via node-scoped `WorkspaceSnapshot` CRs (no inbound gRPC port). Before deleting a workspace Pod during `spec.state: Stopped`, `crema-agent` gracefully stops the container (`SIGTERM` → `SIGKILL` fallback) via `containerd`, extracts only the filtered writable delta layer, compresses it with `zstd`, and publishes an immutable OCI image (`@sha256:...`). When started again (`spec.state: Running`), `kubelet` pulls the saved image and starts a fresh Pod with soft node affinity toward the previous node.
 
 - **Rootfs state** lives in incremental OCI images (file-level diffs, including `.wh.*` whiteouts for deleted files).
 - **Persistent data** stays on PVCs and is not included in rootfs snapshots.
-- **Suspend/resume restarts processes**; it persists the filesystem environment, not RAM, running processes, or CUDA contexts.
+- **Stop/start restarts processes**; it persists the filesystem environment, not RAM, running processes, or CUDA contexts.
 
 ## Quickstart (Local `kind`, No Physical GPU Required)
 
@@ -86,19 +86,19 @@ kubectl --context kind-crema-dev exec demo-workspace-ws -- sh -c '
 '
 ```
 
-### 4. Suspend, Scale `nvidia.com/gpu` `0 → 1`, and Resume
+### 4. Stop, Scale `nvidia.com/gpu` `0 → 1`, and Start
 
-`crema` requires suspending before changing compute/GPU resources:
+`crema` requires stopping before changing compute/GPU resources:
 
 ```bash
-# 1) Suspend to snapshot rootfs and release compute
-kubectl --context kind-crema-dev patch gws demo-workspace --type=merge -p '{"spec":{"suspend":true}}'
+# 1) Stop to snapshot rootfs and release compute
+kubectl --context kind-crema-dev patch gws demo-workspace --type=merge -p '{"spec":{"state":"Stopped"}}'
 kubectl --context kind-crema-dev get gws demo-workspace -w
-# Wait for PHASE=Suspended, SEQ=1 (demo-workspace-ws Pod is deleted)
+# Wait for PHASE=Stopped, SEQ=1 (demo-workspace-ws Pod is deleted)
 
-# 2) Scale nvidia.com/gpu from 0 to 1 and resume
+# 2) Scale nvidia.com/gpu from 0 to 1 and start
 kubectl --context kind-crema-dev patch gws demo-workspace --type=json \
-  -p '[{"op":"replace","path":"/spec/suspend","value":false},{"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu","value":"1"}]'
+  -p '[{"op":"replace","path":"/spec/state","value":"Running"},{"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu","value":"1"}]'
 kubectl --context kind-crema-dev get gws demo-workspace -w
 # Wait for PHASE=Running, SEQ=1
 ```
