@@ -6,7 +6,7 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: gpuworkspace-sample
 spec:
-  suspend: false
+  state: Running
   registryRef:
     name: default
   volumeClaimTemplates:

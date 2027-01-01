@@ -7,6 +7,13 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
   - persistentvolumeclaims
   - pods
   verbs:
@@ -18,17 +25,10 @@ rules:
   - update
   - watch
 - apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
   - crema.kubebottle.io
   resources:
   - gpuworkspaces
+  - workspacesnapshots
   verbs:
   - create
   - delete
@@ -59,3 +59,9 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - crema.kubebottle.io
+  resources:
+  - workspacesnapshots/status
+  verbs:
+  - get

@@ -14,8 +14,10 @@ In GPU development environments, users routinely install Python packages, tweak 
 
 **crema** bridges the gap between stateful dev machines and Kubernetes Pods:
 
-- **Stateful GPU Scaling**: Suspend your workspace to save its rootfs, change GPU allocation (`0 ↔ 1 ↔ 4`), and resume with all installed packages and dotfiles intact.
-- **Suspend & Resume**: Release expensive GPU resources when idle (`spec.suspend: true`) and resume from the latest committed OCI image later.
+- **Stateful GPU Scaling**: Stop your workspace to save its rootfs, change GPU allocation (`0 ↔ 1 ↔ 4`), and start again with all installed packages and dotfiles intact.
+- **Stop & Start (`spec.state`)**: Release expensive GPU resources when idle (`spec.state: Stopped`) and restart from the latest committed OCI image (`spec.state: Running`).
+- **Crash Salvage (Stop-then-Commit)**: Workspace Pods run with `RestartPolicy: Never` so OOM/crash exits preserve the writable layer for automatic `CrashRecovery` snapshotting instead of silently resetting the container.
+- **Zero Inbound Agent Ports**: Each node's `crema-agent` watches node-scoped `WorkspaceSnapshot` CRs directly over Kubernetes RBAC (no unauthenticated gRPC port), verifies Pod/Workspace ownership, derives `<repo>/<namespace>/<name>:rev-<seq>-<uid>` locally, filters runtime/mount/NVIDIA placeholders, and commits idempotently with platform-aware `ChainID` checks.
 - **Orthogonal Storage**: Rootfs environment deltas are persisted as incremental `zstd` OCI layers; large datasets, code, and model weights stay on PVCs (`spec.volumeClaimTemplates`).
 - **Kubernetes Native**: Uses standard `corev1.PodTemplateSpec` (supporting `/dev/shm` `emptyDir`, `runtimeClassName`, probes, and secrets), `containerd` `DiffService.Compare`, and standard OCI registries.
 

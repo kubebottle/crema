@@ -2,7 +2,7 @@
 
 > *Crema is the thin golden layer on top of an espresso — just like the thin writable filesystem layer sitting on top of a heavy GPU base image.*
 
-> **Design proposal, not an implemented API.** This document is for engineers familiar with Kubernetes who want to evaluate crema's rootfs persistence model. The repository currently contains design documentation, not a controller or agent implementation.
+> **Implemented Architecture (2027-01 refactor).** `crema` uses `GPUWorkspace` (`spec.state: Running|Stopped`) + node-local `WorkspaceSnapshot` CRs (no inbound gRPC port on `crema-agent`) with **stop-then-commit** semantics (`RestartPolicy: Never`, graceful SIGTERM → SIGKILL fallback, crash/OOM salvage). OCI delta layers are filtered against container OCI mount destinations and 0-byte NVIDIA driver placeholders, resolved for the node platform with `identity.ChainID` verification, and pushed idempotently under `<repo>/<namespace>/<name>:rev-<seq>-<uid>` with `crema.kubebottle.io/snapshot-uid` manifest annotations.
 
 The central rule is **publish the image, persist the operation result, then replace the Pod**. OCI images preserve the workspace rootfs; PVCs preserve separately mounted data. Neither mechanism checkpoints processes or GPU memory. The MVP targets Linux/containerd with OverlayFS, a single workspace container, and a registry reachable by both agents and node runtimes.
 

@@ -26,10 +26,18 @@ jobs:
       - name: Verify kind installation
         run: kind version
 
-      - name: Create kind cluster
-        run: kind create cluster
-
-      - name: Running Test e2e
+      - name: Setup kind cluster, local registry, and mock GPU
         run: |
-          go mod tidy
-          make test-e2e
+          ./hack/kind/setup.sh
+          docker pull alpine:3.20
+          docker tag alpine:3.20 127.0.0.1:5001/library/alpine:3.20
+          docker push 127.0.0.1:5001/library/alpine:3.20
+
+      - name: Build and deploy crema controller and agent
+        run: make kind-deploy
+
+      - name: Run GPUWorkspace E2E tests
+        run: |
+          kubectl config use-context kind-crema-dev
+          CREMA_E2E_PREDEPLOYED=true CERT_MANAGER_INSTALL_SKIP=true \
+            go test ./test/e2e/ -v -ginkgo.v -ginkgo.focus="GPUWorkspace Lifecycle"

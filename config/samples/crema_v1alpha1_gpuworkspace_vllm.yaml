@@ -3,7 +3,7 @@ kind: GPUWorkspace
 metadata:
   name: vllm-llama3
 spec:
-  suspend: false
+  state: Running
   volumeClaimTemplates:
     - metadata:
         name: model-cache

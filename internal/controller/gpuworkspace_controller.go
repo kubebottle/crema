@@ -22,56 +22,54 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cremav1alpha1 "github.com/kubebottle/crema/api/v1alpha1"
-	"github.com/kubebottle/crema/internal/agentpb"
+	"github.com/kubebottle/crema/internal/agent"
 )
 
 const (
-	workspaceFinalizer        = "crema.kubebottle.io/finalizer"
-	defaultRegistryName       = "default"
-	condTypeReady             = "Ready"
-	condTypeSnapshotReady     = "SnapshotReady"
-	condTypeTemplateValid     = "TemplateValid"
-	condTypeDegraded          = "Degraded"
-	opTypeSuspend             = "Suspend"
-	opStageCommitting         = "Committing"
-	opStageCommitted          = "Committed"
-	requeueAfterDeleteWait    = 1 * time.Second
-	requeueAfterCommitFailure = 10 * time.Second
+	workspaceFinalizer     = "crema.kubebottle.io/finalizer"
+	defaultRegistryName    = "default"
+	condTypeReady          = "Ready"
+	condTypeSnapshotReady  = "SnapshotReady"
+	condTypeTemplateValid  = "TemplateValid"
+	condTypeDegraded       = "Degraded"
+	requeueAfterDeleteWait = 1 * time.Second
 )
 
-// GPUWorkspaceReconciler reconciles a GPUWorkspace object.
+// GPUWorkspaceReconciler reconciles a GPUWorkspace object by orchestrating Pods
+// and node-local WorkspaceSnapshot CRs (async stop-then-commit).
 type GPUWorkspaceReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
-	AgentClient AgentClient
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+	Recorder  record.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=crema.kubebottle.io,resources=gpuworkspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=crema.kubebottle.io,resources=gpuworkspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=crema.kubebottle.io,resources=gpuworkspaces/finalizers,verbs=update
+// +kubebuilder:rbac:groups=crema.kubebottle.io,resources=workspacesnapshots,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=crema.kubebottle.io,resources=workspacesnapshots/status,verbs=get
 // +kubebuilder:rbac:groups=crema.kubebottle.io,resources=snapshotregistries,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-// Reconcile drives GPUWorkspace lifecycle transitions safely (commit -> persist -> delete -> recreate).
+// Reconcile drives GPUWorkspace transitions via watch-driven WorkspaceSnapshot CRs.
 func (r *GPUWorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var ws cremav1alpha1.GPUWorkspace
 	if err := r.Get(ctx, req.NamespacedName, &ws); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -80,7 +78,6 @@ func (r *GPUWorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	// Handle deletion and finalizer cleanup.
 	if !ws.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, &ws)
 	}
@@ -89,44 +86,17 @@ func (r *GPUWorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err := r.Update(ctx, &ws); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{Requeue: true}, nil
-	}
-
-	// Validate spec.template.spec.containers[0].
-	if len(ws.Spec.Template.Spec.Containers) == 0 {
-		setCondition(&ws, condTypeTemplateValid, metav1.ConditionFalse, "MissingContainer", "spec.template.spec.containers must contain at least one container")
-		setCondition(&ws, condTypeReady, metav1.ConditionFalse, "InvalidTemplate", "spec.template.spec.containers is empty")
-		_ = r.Status().Update(ctx, &ws)
 		return ctrl.Result{}, nil
 	}
 
-	desiredBaseImage := ws.Spec.Template.Spec.Containers[0].Image
-	if ws.Status.BaseImage == "" {
-		ws.Status.BaseImage = desiredBaseImage
-		ws.Status.CurrentImage = desiredBaseImage
+	// Always drive an in-flight WorkspaceSnapshot to completion before validating
+	// subsequent spec edits so user mutations cannot wedge active operations.
+	if ws.Status.ActiveSnapshot != "" {
+		return r.reconcileActiveSnapshot(ctx, &ws)
 	}
-	if desiredBaseImage != ws.Status.BaseImage {
-		setCondition(&ws, condTypeTemplateValid, metav1.ConditionFalse, "BaseImageImmutable",
-			fmt.Sprintf("changing containers[0].image from %q to %q after initialization is not supported", ws.Status.BaseImage, desiredBaseImage))
-		setCondition(&ws, condTypeReady, metav1.ConditionFalse, "InvalidTemplate", "base image cannot be modified after initialization")
-		if err := r.Status().Update(ctx, &ws); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
-	}
-	setCondition(&ws, condTypeTemplateValid, metav1.ConditionTrue, "Valid", "workspace template is valid")
 
-	// Ensure PVCs from VolumeClaimTemplates exist (retained across Suspend/Recreate).
-	if err := r.ensurePVCs(ctx, &ws); err != nil {
-		log.Error(err, "failed to ensure PVCs")
-		setCondition(&ws, condTypeDegraded, metav1.ConditionTrue, "PVCError", err.Error())
-		_ = r.Status().Update(ctx, &ws)
+	if done, err := r.validateAndEnsureStorage(ctx, &ws); done {
 		return ctrl.Result{}, err
-	}
-
-	// Continue in-flight crash-recoverable operation if present.
-	if ws.Status.Operation != nil {
-		return r.reconcileOperation(ctx, &ws)
 	}
 
 	templateHash, err := ComputeTemplateHash(ws.Spec.Template)
@@ -139,107 +109,59 @@ func (r *GPUWorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	// Suspend flow.
-	if ws.Spec.Suspend {
-		if pod == nil {
-			ws.Status.Phase = cremav1alpha1.PhaseSuspended
-			ws.Status.PodName = ""
-			ws.Status.AppliedTemplateHash = templateHash
-			ws.Status.ObservedGeneration = ws.Generation
-			setCondition(&ws, condTypeReady, metav1.ConditionFalse, "Suspended", "workspace is suspended and GPU resources are released")
-			if err := r.Status().Update(ctx, &ws); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, nil
-		}
-
-		// If Pod has a started container, commit its rootfs before deleting.
-		if containerID, ok := mainContainerID(pod); ok && pod.Spec.NodeName != "" {
-			return r.startOperation(ctx, &ws, pod, containerID, opTypeSuspend, "Suspend")
-		}
-
-		// Pod never started a container yet; delete directly without committing.
-		if err := r.deletePodWithUID(ctx, pod); err != nil {
-			return ctrl.Result{}, err
-		}
-		ws.Status.Phase = cremav1alpha1.PhaseSnapshotting
-		_ = r.Status().Update(ctx, &ws)
-		return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, nil
+	if desiredState(&ws) == cremav1alpha1.StateStopped {
+		return r.reconcileStopped(ctx, &ws, pod, templateHash)
 	}
-
-	// Active (non-suspended) flow.
-	if pod == nil {
-		if ws.Status.Phase == cremav1alpha1.PhaseSuspended || ws.Status.Phase == cremav1alpha1.PhaseRecreating {
-			ws.Status.Phase = cremav1alpha1.PhaseRecreating
-		} else {
-			ws.Status.Phase = cremav1alpha1.PhasePending
-		}
-		if err := r.createWorkspacePod(ctx, &ws, ws.Status.CurrentImage, templateHash); err != nil {
-			setCondition(&ws, condTypeDegraded, metav1.ConditionTrue, "PodCreateFailed", err.Error())
-			_ = r.Status().Update(ctx, &ws)
-			return ctrl.Result{}, err
-		}
-		ws.Status.PodName = WorkspacePodName(ws.Name)
-		ws.Status.AppliedTemplateHash = templateHash
-		ws.Status.ObservedGeneration = ws.Generation
-		setCondition(&ws, condTypeReady, metav1.ConditionFalse, "PodCreating", "waiting for workspace Pod to become Ready")
-		setCondition(&ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "no errors")
-		if err := r.Status().Update(ctx, &ws); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
-	}
-
-	// Track Pod node & baseImageDigest once scheduled/pulled.
-	ws.Status.PodName = pod.Name
-	if pod.Spec.NodeName != "" {
-		ws.Status.NodeName = pod.Spec.NodeName
-	}
-	if ws.Status.BaseImageDigest == "" {
-		if imgID := mainContainerImageID(pod); imgID != "" {
-			ws.Status.BaseImageDigest = imgID
-		}
-	}
-
-	// Strategy B: refuse template changes while workspace is active; require suspend=true first.
-	if ws.Status.AppliedTemplateHash != "" && ws.Status.AppliedTemplateHash != templateHash {
-		if _, ok := mainContainerID(pod); ok {
-			setCondition(&ws, condTypeTemplateValid, metav1.ConditionFalse, "MustSuspendBeforeUpdate",
-				"cannot modify spec.template while workspace is active; set spec.suspend=true first, wait for Suspended, then update template and resume")
-			if err := r.Status().Update(ctx, &ws); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, nil
-		}
-		// Pod hasn't started container yet; delete and recreate directly.
-		if err := r.deletePodWithUID(ctx, pod); err != nil {
-			return ctrl.Result{}, err
-		}
-		ws.Status.Phase = cremav1alpha1.PhaseRecreating
-		_ = r.Status().Update(ctx, &ws)
-		return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, nil
-	}
-
-	if isPodReady(pod) {
-		ws.Status.Phase = cremav1alpha1.PhaseRunning
-		ws.Status.AppliedTemplateHash = templateHash
-		ws.Status.ObservedGeneration = ws.Generation
-		setCondition(&ws, condTypeReady, metav1.ConditionTrue, "PodReady", "workspace Pod is Ready")
-		setCondition(&ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "workspace is healthy")
-	} else {
-		if ws.Status.Phase == "" {
-			ws.Status.Phase = cremav1alpha1.PhasePending
-		}
-		setCondition(&ws, condTypeReady, metav1.ConditionFalse, "PodNotReady", fmt.Sprintf("Pod phase is %s", pod.Status.Phase))
-	}
-
-	if err := r.Status().Update(ctx, &ws); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return r.reconcileRunning(ctx, &ws, pod, templateHash)
 }
 
-func (r *GPUWorkspaceReconciler) reconcileDelete(ctx context.Context, ws *cremav1alpha1.GPUWorkspace) (ctrl.Result, error) {
+func desiredState(ws *cremav1alpha1.GPUWorkspace) cremav1alpha1.WorkspaceState {
+	if ws.Spec.State == cremav1alpha1.StateStopped {
+		return cremav1alpha1.StateStopped
+	}
+	return cremav1alpha1.StateRunning
+}
+
+func (r *GPUWorkspaceReconciler) validateAndEnsureStorage(
+	ctx context.Context, ws *cremav1alpha1.GPUWorkspace,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	if len(ws.Spec.Template.Spec.Containers) == 0 {
+		setCondition(ws, condTypeTemplateValid, metav1.ConditionFalse, "MissingContainer",
+			"spec.template.spec.containers must contain at least one container")
+		setCondition(ws, condTypeReady, metav1.ConditionFalse, "InvalidTemplate",
+			"spec.template.spec.containers is empty")
+		_ = r.Status().Update(ctx, ws)
+		return true, nil
+	}
+
+	desiredBase := ws.Spec.Template.Spec.Containers[0].Image
+	if ws.Status.BaseImage == "" {
+		ws.Status.BaseImage = desiredBase
+		ws.Status.CurrentImage = desiredBase
+	}
+	if desiredBase != ws.Status.BaseImage {
+		msg := fmt.Sprintf("changing containers[0].image from %q to %q after initialization is not supported",
+			ws.Status.BaseImage, desiredBase)
+		setCondition(ws, condTypeTemplateValid, metav1.ConditionFalse, "BaseImageImmutable", msg)
+		setCondition(ws, condTypeReady, metav1.ConditionFalse, "InvalidTemplate",
+			"base image cannot be modified after initialization")
+		return true, r.Status().Update(ctx, ws)
+	}
+	setCondition(ws, condTypeTemplateValid, metav1.ConditionTrue, "Valid", "workspace template is valid")
+
+	if err := r.ensurePVCs(ctx, ws); err != nil {
+		log.Error(err, "failed to ensure PVCs")
+		setCondition(ws, condTypeDegraded, metav1.ConditionTrue, "PVCError", err.Error())
+		_ = r.Status().Update(ctx, ws)
+		return true, err
+	}
+	return false, nil
+}
+
+func (r *GPUWorkspaceReconciler) reconcileDelete(
+	ctx context.Context, ws *cremav1alpha1.GPUWorkspace,
+) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(ws, workspaceFinalizer) {
 		return ctrl.Result{}, nil
 	}
@@ -254,190 +176,318 @@ func (r *GPUWorkspaceReconciler) reconcileDelete(ctx context.Context, ws *cremav
 		return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, nil
 	}
 	controllerutil.RemoveFinalizer(ws, workspaceFinalizer)
-	if err := r.Update(ctx, ws); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.Update(ctx, ws)
 }
 
-func (r *GPUWorkspaceReconciler) startOperation(
+func (r *GPUWorkspaceReconciler) reconcileStopped(
+	ctx context.Context, ws *cremav1alpha1.GPUWorkspace, pod *corev1.Pod, templateHash string,
+) (ctrl.Result, error) {
+	if pod == nil {
+		ws.Status.Phase = cremav1alpha1.PhaseStopped
+		ws.Status.PodName = ""
+		ws.Status.AppliedTemplateHash = templateHash
+		ws.Status.ObservedGeneration = ws.Generation
+		setCondition(ws, condTypeReady, metav1.ConditionFalse, "Stopped",
+			"workspace is stopped and GPU resources are released")
+		return ctrl.Result{}, r.Status().Update(ctx, ws)
+	}
+
+	mainName := ws.Spec.Template.Spec.Containers[0].Name
+	if status, ok := mainContainerStatus(pod, mainName); ok && status.ContainerID != "" && pod.Spec.NodeName != "" {
+		return r.startSnapshot(ctx, ws, pod, mainName, status.ContainerID, cremav1alpha1.SnapshotReasonStop)
+	}
+
+	if err := r.deletePodWithUID(ctx, pod); err != nil {
+		return ctrl.Result{}, err
+	}
+	ws.Status.Phase = cremav1alpha1.PhaseSnapshotting
+	return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, r.Status().Update(ctx, ws)
+}
+
+func (r *GPUWorkspaceReconciler) reconcileRunning(
+	ctx context.Context, ws *cremav1alpha1.GPUWorkspace, pod *corev1.Pod, templateHash string,
+) (ctrl.Result, error) {
+	if pod == nil {
+		return r.createPodAndUpdateStatus(ctx, ws, templateHash)
+	}
+
+	ws.Status.PodName = pod.Name
+	if pod.Spec.NodeName != "" {
+		ws.Status.NodeName = pod.Spec.NodeName
+	}
+
+	mainName := ws.Spec.Template.Spec.Containers[0].Name
+	status, hasStatus := mainContainerStatus(pod, mainName)
+	if ws.Status.BaseImageDigest == "" && hasStatus && strings.Contains(status.ImageID, "@sha256:") {
+		ws.Status.BaseImageDigest = status.ImageID
+	}
+
+	// Automatic crash/OOM salvage: RestartPolicyNever preserves the exited container's
+	// writable layer so we snapshot and recreate instead of silently losing state.
+	if hasStatus && status.State.Terminated != nil && status.ContainerID != "" && pod.Spec.NodeName != "" {
+		r.recordEvent(ws, corev1.EventTypeWarning, "CrashDetected",
+			fmt.Sprintf("container %q exited (code=%d reason=%s); salvaging rootfs",
+				mainName, status.State.Terminated.ExitCode, status.State.Terminated.Reason))
+		return r.startSnapshot(ctx, ws, pod, mainName, status.ContainerID, cremav1alpha1.SnapshotReasonCrashRecovery)
+	}
+
+	if ws.Status.AppliedTemplateHash != "" && ws.Status.AppliedTemplateHash != templateHash {
+		if hasStatus && status.ContainerID != "" {
+			setCondition(ws, condTypeTemplateValid, metav1.ConditionFalse, "MustStopBeforeUpdate",
+				"cannot modify spec.template while workspace is active; set spec.state=Stopped first")
+			return ctrl.Result{}, r.Status().Update(ctx, ws)
+		}
+		if err := r.deletePodWithUID(ctx, pod); err != nil {
+			return ctrl.Result{}, err
+		}
+		ws.Status.Phase = cremav1alpha1.PhaseStarting
+		return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, r.Status().Update(ctx, ws)
+	}
+
+	if isPodReady(pod) {
+		ws.Status.Phase = cremav1alpha1.PhaseRunning
+		ws.Status.AppliedTemplateHash = templateHash
+		ws.Status.ObservedGeneration = ws.Generation
+		setCondition(ws, condTypeReady, metav1.ConditionTrue, "PodReady", "workspace Pod is Ready")
+		setCondition(ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "workspace is healthy")
+	} else {
+		if ws.Status.Phase == "" {
+			ws.Status.Phase = cremav1alpha1.PhasePending
+		}
+		setCondition(ws, condTypeReady, metav1.ConditionFalse, "PodNotReady",
+			fmt.Sprintf("Pod phase is %s", pod.Status.Phase))
+	}
+	return ctrl.Result{}, r.Status().Update(ctx, ws)
+}
+
+func (r *GPUWorkspaceReconciler) createPodAndUpdateStatus(
+	ctx context.Context, ws *cremav1alpha1.GPUWorkspace, templateHash string,
+) (ctrl.Result, error) {
+	if ws.Status.Phase == cremav1alpha1.PhaseStopped || ws.Status.Phase == cremav1alpha1.PhaseStarting {
+		ws.Status.Phase = cremav1alpha1.PhaseStarting
+	} else {
+		ws.Status.Phase = cremav1alpha1.PhasePending
+	}
+	pullSecret := r.resolvePullSecretName(ctx, ws)
+	pod := BuildWorkspacePod(ws, ws.Status.CurrentImage, templateHash, pullSecret)
+	if err := controllerutil.SetControllerReference(ws, pod, r.Scheme); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
+		setCondition(ws, condTypeDegraded, metav1.ConditionTrue, "PodCreateFailed", err.Error())
+		_ = r.Status().Update(ctx, ws)
+		return ctrl.Result{}, err
+	}
+	r.recordEvent(ws, corev1.EventTypeNormal, "PodCreated",
+		fmt.Sprintf("created workspace Pod %s with image %s", pod.Name, ws.Status.CurrentImage))
+	ws.Status.PodName = pod.Name
+	ws.Status.AppliedTemplateHash = templateHash
+	ws.Status.ObservedGeneration = ws.Generation
+	setCondition(ws, condTypeReady, metav1.ConditionFalse, "PodCreating", "waiting for workspace Pod to become Ready")
+	setCondition(ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "no errors")
+	return ctrl.Result{}, r.Status().Update(ctx, ws)
+}
+
+func (r *GPUWorkspaceReconciler) startSnapshot(
 	ctx context.Context,
 	ws *cremav1alpha1.GPUWorkspace,
 	pod *corev1.Pod,
-	containerID, opType, reason string,
+	containerName, containerID, reason string,
 ) (ctrl.Result, error) {
+	nextSeq := ws.Status.SnapshotSeq + 1
+	snapName := WorkspaceSnapshotName(ws.Name, nextSeq)
+
 	sourceImage := ws.Status.CurrentImage
-	if len(pod.Spec.Containers) > 0 && pod.Spec.Containers[0].Image != "" {
-		sourceImage = pod.Spec.Containers[0].Image
+	for _, c := range pod.Spec.Containers {
+		if c.Name == containerName && c.Image != "" {
+			sourceImage = c.Image
+			break
+		}
 	}
-	ws.Status.Phase = cremav1alpha1.PhaseSnapshotting
-	ws.Status.Operation = &cremav1alpha1.OperationStatus{
-		ID:           uuid.NewString(),
-		Type:         opType,
-		Stage:        opStageCommitting,
-		SourcePodUID: string(pod.UID),
-		SourceImage:  sourceImage,
-		ContainerID:  containerID,
-		NodeName:     pod.Spec.NodeName,
-		Generation:   ws.Generation,
-		Reason:       reason,
-		TargetSeq:    ws.Status.SnapshotSeq + 1,
-	}
-	setCondition(ws, condTypeReady, metav1.ConditionFalse, "Snapshotting", "capturing container rootfs delta")
-	if err := r.Status().Update(ctx, ws); err != nil {
+
+	var existing cremav1alpha1.WorkspaceSnapshot
+	err := r.Get(ctx, types.NamespacedName{Namespace: ws.Namespace, Name: snapName}, &existing)
+	if apierrors.IsNotFound(err) {
+		snap := &cremav1alpha1.WorkspaceSnapshot{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      snapName,
+				Namespace: ws.Namespace,
+				Labels: map[string]string{
+					labelWorkspaceName:          ws.Name,
+					cremav1alpha1.LabelNodeName: pod.Spec.NodeName,
+				},
+			},
+			Spec: cremav1alpha1.WorkspaceSnapshotSpec{
+				WorkspaceName:      ws.Name,
+				WorkspaceUID:       ws.UID,
+				PodName:            pod.Name,
+				PodUID:             pod.UID,
+				ContainerName:      containerName,
+				ContainerID:        containerID,
+				NodeName:           pod.Spec.NodeName,
+				ParentImageRef:     sourceImage,
+				TargetSeq:          nextSeq,
+				RegistryRef:        ws.Spec.RegistryRef,
+				Compression:        agent.CompressionZstd,
+				Reason:             reason,
+				GracePeriodSeconds: pod.Spec.TerminationGracePeriodSeconds,
+			},
+		}
+		if err := controllerutil.SetControllerReference(ws, snap, r.Scheme); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.Create(ctx, snap); err != nil && !apierrors.IsAlreadyExists(err) {
+			return ctrl.Result{}, err
+		}
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{Requeue: true}, nil
+
+	ws.Status.Phase = cremav1alpha1.PhaseSnapshotting
+	ws.Status.ActiveSnapshot = snapName
+	setCondition(ws, condTypeReady, metav1.ConditionFalse, "Snapshotting",
+		fmt.Sprintf("waiting for WorkspaceSnapshot %s (%s)", snapName, reason))
+	return ctrl.Result{}, r.Status().Update(ctx, ws)
 }
 
-func (r *GPUWorkspaceReconciler) reconcileOperation(ctx context.Context, ws *cremav1alpha1.GPUWorkspace) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-	op := ws.Status.Operation
+func (r *GPUWorkspaceReconciler) reconcileActiveSnapshot(
+	ctx context.Context, ws *cremav1alpha1.GPUWorkspace,
+) (ctrl.Result, error) {
+	snapKey := types.NamespacedName{Namespace: ws.Namespace, Name: ws.Status.ActiveSnapshot}
+	var snap cremav1alpha1.WorkspaceSnapshot
+	if err := r.Get(ctx, snapKey, &snap); err != nil {
+		if apierrors.IsNotFound(err) {
+			ws.Status.ActiveSnapshot = ""
+			return ctrl.Result{}, r.Status().Update(ctx, ws)
+		}
+		return ctrl.Result{}, err
+	}
 
 	pod, err := r.getWorkspacePod(ctx, ws)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	switch op.Stage {
-	case opStageCommitting:
-		// If source Pod disappeared before commit succeeded, recover cleanly.
-		if pod == nil || string(pod.UID) != op.SourcePodUID {
-			log.Info("source pod lost before commit completed, recovering from last currentImage", "operationID", op.ID)
-			ws.Status.Operation = nil
-			setCondition(ws, condTypeSnapshotReady, metav1.ConditionFalse, "SourcePodLost", "source Pod disappeared before snapshot completed")
-			if ws.Spec.Suspend {
-				ws.Status.Phase = cremav1alpha1.PhaseSuspended
-				ws.Status.PodName = ""
-			} else {
-				ws.Status.Phase = cremav1alpha1.PhaseRecreating
-			}
-			if err := r.Status().Update(ctx, ws); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{Requeue: true}, nil
-		}
-
-		resp, err := r.invokeAgentCommit(ctx, ws, pod, op)
-		if err != nil {
-			log.Error(err, "agent CommitContainer failed, retaining source Pod", "operationID", op.ID)
-			ws.Status.Phase = cremav1alpha1.PhaseFailed
-			setCondition(ws, condTypeSnapshotReady, metav1.ConditionFalse, "CommitFailed", err.Error())
-			setCondition(ws, condTypeDegraded, metav1.ConditionTrue, "SnapshotFailed", err.Error())
-			_ = r.Status().Update(ctx, ws)
-			return ctrl.Result{RequeueAfter: requeueAfterCommitFailure}, nil
-		}
-
-		ws.Status.CurrentImage = resp.ImageRef
-		ws.Status.SnapshotSeq = op.TargetSeq
-		op.CommittedImage = resp.ImageRef
-		op.Stage = opStageCommitted
-		setCondition(ws, condTypeSnapshotReady, metav1.ConditionTrue, "Committed",
-			fmt.Sprintf("committed %s (%s)", resp.ImageDigest, resp.DiffSummary))
-		setCondition(ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "snapshot committed")
-		if err := r.Status().Update(ctx, ws); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{Requeue: true}, nil
-
-	case opStageCommitted:
-		if pod != nil && string(pod.UID) == op.SourcePodUID {
-			if err := r.deletePodWithUID(ctx, pod); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, nil
-		}
-
-		// Source Pod is gone; finalize operation.
-		templateHash, _ := ComputeTemplateHash(ws.Spec.Template)
-		ws.Status.Operation = nil
-		ws.Status.PodName = ""
-		ws.Status.AppliedTemplateHash = templateHash
-		ws.Status.ObservedGeneration = ws.Generation
-		if ws.Spec.Suspend {
-			ws.Status.Phase = cremav1alpha1.PhaseSuspended
-			setCondition(ws, condTypeReady, metav1.ConditionFalse, "Suspended", "workspace suspended after snapshot")
-			if err := r.Status().Update(ctx, ws); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, nil
-		}
-
-		// User set suspend=false before deletion finished; recreate from CurrentImage.
-		ws.Status.Phase = cremav1alpha1.PhaseRecreating
-		if err := r.Status().Update(ctx, ws); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{Requeue: true}, nil
-
+	switch snap.Status.Phase {
+	case cremav1alpha1.SnapshotPhaseSucceeded:
+		return r.finalizeSucceededSnapshot(ctx, ws, &snap, pod)
+	case cremav1alpha1.SnapshotPhaseFailed:
+		return r.handleFailedSnapshot(ctx, ws, &snap, pod)
 	default:
-		ws.Status.Operation = nil
-		if err := r.Status().Update(ctx, ws); err != nil {
-			return ctrl.Result{}, err
+		// Allow cancelling a pending user-initiated stop before the agent starts signaling the container.
+		if snap.Status.Phase == "" || snap.Status.Phase == cremav1alpha1.SnapshotPhasePending {
+			if desiredState(ws) == cremav1alpha1.StateRunning &&
+				snap.Spec.Reason == cremav1alpha1.SnapshotReasonStop &&
+				isContainerStillRunning(pod, snap.Spec.ContainerName) {
+				if err := r.Delete(ctx, &snap); err != nil && !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, err
+				}
+				ws.Status.ActiveSnapshot = ""
+				ws.Status.Phase = cremav1alpha1.PhaseRunning
+				setCondition(ws, condTypeReady, metav1.ConditionTrue, "StopCancelled", "stop cancelled before commit began")
+				return ctrl.Result{}, r.Status().Update(ctx, ws)
+			}
 		}
-		return ctrl.Result{Requeue: true}, nil
+		if pod == nil || pod.UID != snap.Spec.PodUID {
+			r.recordEvent(ws, corev1.EventTypeWarning, "SourcePodLost",
+				fmt.Sprintf("source Pod disappeared before snapshot %s succeeded", snap.Name))
+			_ = r.Delete(ctx, &snap)
+			ws.Status.ActiveSnapshot = ""
+			ws.Status.PodName = ""
+			setCondition(ws, condTypeSnapshotReady, metav1.ConditionFalse, "SourcePodLost",
+				"source Pod disappeared before snapshot completed")
+			if desiredState(ws) == cremav1alpha1.StateStopped {
+				ws.Status.Phase = cremav1alpha1.PhaseStopped
+			} else {
+				ws.Status.Phase = cremav1alpha1.PhaseStarting
+			}
+			return ctrl.Result{}, r.Status().Update(ctx, ws)
+		}
+		return ctrl.Result{}, nil
 	}
 }
 
-func (r *GPUWorkspaceReconciler) invokeAgentCommit(
+func (r *GPUWorkspaceReconciler) finalizeSucceededSnapshot(
 	ctx context.Context,
 	ws *cremav1alpha1.GPUWorkspace,
+	snap *cremav1alpha1.WorkspaceSnapshot,
 	pod *corev1.Pod,
-	op *cremav1alpha1.OperationStatus,
-) (*agentpb.CommitContainerResponse, error) {
-	if r.AgentClient == nil {
-		return nil, fmt.Errorf("agent client is not configured")
+) (ctrl.Result, error) {
+	if snap.Spec.TargetSeq > ws.Status.SnapshotSeq {
+		ws.Status.SnapshotSeq = snap.Spec.TargetSeq
+		ws.Status.CurrentImage = snap.Status.ImageRef
+		setCondition(ws, condTypeSnapshotReady, metav1.ConditionTrue, "Committed",
+			fmt.Sprintf("committed %s (%s)", snap.Status.ImageDigest, snap.Status.DiffSummary))
+		setCondition(ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "snapshot committed")
+		r.recordEvent(ws, corev1.EventTypeNormal, "SnapshotSucceeded",
+			fmt.Sprintf("snapshot %s published %s", snap.Name, snap.Status.ImageDigest))
 	}
 
+	if pod != nil && pod.UID == snap.Spec.PodUID {
+		if err := r.deletePodWithUID(ctx, pod); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.Status().Update(ctx, ws); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, nil
+	}
+
+	templateHash, _ := ComputeTemplateHash(ws.Spec.Template)
+	ws.Status.ActiveSnapshot = ""
+	ws.Status.PodName = ""
+	ws.Status.AppliedTemplateHash = templateHash
+	ws.Status.ObservedGeneration = ws.Generation
+	if desiredState(ws) == cremav1alpha1.StateStopped {
+		ws.Status.Phase = cremav1alpha1.PhaseStopped
+		setCondition(ws, condTypeReady, metav1.ConditionFalse, "Stopped", "workspace stopped after snapshot")
+	} else {
+		ws.Status.Phase = cremav1alpha1.PhaseStarting
+		setCondition(ws, condTypeReady, metav1.ConditionFalse, "Starting", "recreating workspace Pod from snapshot")
+	}
+	return ctrl.Result{}, r.Status().Update(ctx, ws)
+}
+
+func (r *GPUWorkspaceReconciler) handleFailedSnapshot(
+	ctx context.Context,
+	ws *cremav1alpha1.GPUWorkspace,
+	snap *cremav1alpha1.WorkspaceSnapshot,
+	pod *corev1.Pod,
+) (ctrl.Result, error) {
+	if snap.Status.Attempts < agent.MaxSnapshotAttempts {
+		return ctrl.Result{}, nil
+	}
+	ws.Status.Phase = cremav1alpha1.PhaseFailed
+	setCondition(ws, condTypeSnapshotReady, metav1.ConditionFalse, "CommitFailed", snap.Status.Message)
+	setCondition(ws, condTypeDegraded, metav1.ConditionTrue, "SnapshotFailed", snap.Status.Message)
+	r.recordEvent(ws, corev1.EventTypeWarning, "SnapshotFailed", snap.Status.Message)
+
+	if desiredState(ws) == cremav1alpha1.StateRunning &&
+		snap.Spec.Reason == cremav1alpha1.SnapshotReasonStop &&
+		isContainerStillRunning(pod, snap.Spec.ContainerName) {
+		ws.Status.ActiveSnapshot = ""
+		ws.Status.Phase = cremav1alpha1.PhaseRunning
+		setCondition(ws, condTypeReady, metav1.ConditionTrue, "StopAborted", "aborted failed stop after state returned to Running")
+	}
+	return ctrl.Result{}, r.Status().Update(ctx, ws)
+}
+
+func (r *GPUWorkspaceReconciler) resolvePullSecretName(ctx context.Context, ws *cremav1alpha1.GPUWorkspace) string {
 	regName := defaultRegistryName
 	if ws.Spec.RegistryRef != nil && ws.Spec.RegistryRef.Name != "" {
 		regName = ws.Spec.RegistryRef.Name
 	}
-
 	var sreg cremav1alpha1.SnapshotRegistry
 	if err := r.Get(ctx, types.NamespacedName{Name: regName}, &sreg); err != nil {
-		return nil, fmt.Errorf("get SnapshotRegistry %q: %w", regName, err)
+		return ""
 	}
-
-	var dockerConfigJSON []byte
-	if sreg.Spec.SecretRef != nil && sreg.Spec.SecretRef.Name != "" {
-		ns := sreg.Spec.SecretRef.Namespace
-		if ns == "" {
-			ns = ws.Namespace
-		}
-		var sec corev1.Secret
-		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: sreg.Spec.SecretRef.Name}, &sec); err != nil {
-			return nil, fmt.Errorf("get registry secret %s/%s: %w", ns, sreg.Spec.SecretRef.Name, err)
-		}
-		dockerConfigJSON = sec.Data[corev1.DockerConfigJsonKey]
+	if sreg.Spec.SecretRef == nil || sreg.Spec.SecretRef.Name == "" {
+		return ""
 	}
-
-	targetRepo := strings.TrimSuffix(sreg.Spec.Repository, "/") + "/" + ws.Namespace + "-" + ws.Name
-	targetTag := fmt.Sprintf("rev-%d", op.TargetSeq)
-
-	parentImage := op.SourceImage
-	if parentImage == "" {
-		parentImage = ws.Status.CurrentImage
+	if sreg.Spec.SecretRef.Namespace == "" || sreg.Spec.SecretRef.Namespace == ws.Namespace {
+		return sreg.Spec.SecretRef.Name
 	}
-
-	return r.AgentClient.CommitContainer(ctx, op.NodeName, &agentpb.CommitContainerRequest{
-		OperationId:           op.ID,
-		WorkspaceUid:          string(ws.UID),
-		WorkspaceNamespace:    ws.Namespace,
-		WorkspaceName:         ws.Name,
-		PodName:               pod.Name,
-		PodUid:                string(pod.UID),
-		ContainerName:         ws.Spec.Template.Spec.Containers[0].Name,
-		ContainerId:           op.ContainerID,
-		TargetRepository:      targetRepo,
-		TargetTag:             targetTag,
-		ParentImageRef:        parentImage,
-		Compression:           "zstd",
-		PlainHttp:             sreg.Spec.PlainHTTP,
-		InsecureSkipTlsVerify: sreg.Spec.InsecureSkipTLSVerify,
-		DockerConfigJson:      dockerConfigJSON,
-		KeepQuiesced:          true,
-	})
+	return ""
 }
 
 func (r *GPUWorkspaceReconciler) ensurePVCs(ctx context.Context, ws *cremav1alpha1.GPUWorkspace) error {
@@ -472,7 +522,9 @@ func (r *GPUWorkspaceReconciler) ensurePVCs(ctx context.Context, ws *cremav1alph
 	return nil
 }
 
-func (r *GPUWorkspaceReconciler) getWorkspacePod(ctx context.Context, ws *cremav1alpha1.GPUWorkspace) (*corev1.Pod, error) {
+func (r *GPUWorkspaceReconciler) getWorkspacePod(
+	ctx context.Context, ws *cremav1alpha1.GPUWorkspace,
+) (*corev1.Pod, error) {
 	var pod corev1.Pod
 	err := r.Get(ctx, types.NamespacedName{Namespace: ws.Namespace, Name: WorkspacePodName(ws.Name)}, &pod)
 	if err != nil {
@@ -481,19 +533,10 @@ func (r *GPUWorkspaceReconciler) getWorkspacePod(ctx context.Context, ws *cremav
 		}
 		return nil, err
 	}
+	if !metav1.IsControlledBy(&pod, ws) {
+		return nil, fmt.Errorf("pod %s/%s exists but is not owned by GPUWorkspace %s", pod.Namespace, pod.Name, ws.Name)
+	}
 	return &pod, nil
-}
-
-func (r *GPUWorkspaceReconciler) createWorkspacePod(ctx context.Context, ws *cremav1alpha1.GPUWorkspace, image, templateHash string) error {
-	pod := BuildWorkspacePod(ws, image, templateHash)
-	if err := controllerutil.SetControllerReference(ws, pod, r.Scheme); err != nil {
-		return err
-	}
-	err := r.Create(ctx, pod)
-	if apierrors.IsAlreadyExists(err) {
-		return nil
-	}
-	return err
 }
 
 func (r *GPUWorkspaceReconciler) deletePodWithUID(ctx context.Context, pod *corev1.Pod) error {
@@ -501,8 +544,7 @@ func (r *GPUWorkspaceReconciler) deletePodWithUID(ctx context.Context, pod *core
 		return nil
 	}
 	err := r.Delete(ctx, pod, &client.DeleteOptions{
-		Preconditions:      &metav1.Preconditions{UID: &pod.UID},
-		GracePeriodSeconds: ptr.To(int64(2)),
+		Preconditions: &metav1.Preconditions{UID: &pod.UID},
 	})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -510,26 +552,36 @@ func (r *GPUWorkspaceReconciler) deletePodWithUID(ctx context.Context, pod *core
 	return err
 }
 
-func mainContainerID(pod *corev1.Pod) (string, bool) {
-	if len(pod.Status.ContainerStatuses) == 0 {
-		return "", false
+func (r *GPUWorkspaceReconciler) recordEvent(ws *cremav1alpha1.GPUWorkspace, eventType, reason, message string) {
+	if r.Recorder != nil {
+		r.Recorder.Event(ws, eventType, reason, message)
 	}
-	cid := pod.Status.ContainerStatuses[0].ContainerID
-	if cid == "" {
-		return "", false
-	}
-	return cid, true
 }
 
-func mainContainerImageID(pod *corev1.Pod) string {
-	if len(pod.Status.ContainerStatuses) == 0 {
-		return ""
+func mainContainerStatus(pod *corev1.Pod, containerName string) (corev1.ContainerStatus, bool) {
+	if pod == nil {
+		return corev1.ContainerStatus{}, false
 	}
-	imgID := pod.Status.ContainerStatuses[0].ImageID
-	if strings.Contains(imgID, "@sha256:") {
-		return imgID
+	for _, st := range pod.Status.ContainerStatuses {
+		if st.Name == containerName {
+			return st, true
+		}
 	}
-	return ""
+	return corev1.ContainerStatus{}, false
+}
+
+func isContainerStillRunning(pod *corev1.Pod, containerName string) bool {
+	st, ok := mainContainerStatus(pod, containerName)
+	return ok && st.State.Running != nil
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func setCondition(ws *cremav1alpha1.GPUWorkspace, condType string, status metav1.ConditionStatus, reason, msg string) {
@@ -547,6 +599,8 @@ func (r *GPUWorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cremav1alpha1.GPUWorkspace{}).
 		Owns(&corev1.Pod{}).
+		Owns(&cremav1alpha1.WorkspaceSnapshot{}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).
 		Named("gpuworkspace").
 		Complete(r)
 }

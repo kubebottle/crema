@@ -15,6 +15,7 @@ spec:
       labels:
         app.kubernetes.io/name: crema-agent
     spec:
+      serviceAccountName: agent
       tolerations:
         - operator: Exists
       containers:
@@ -22,25 +23,24 @@ spec:
           image: crema-agent:latest
           imagePullPolicy: IfNotPresent
           args:
-            - --listen-addr=:9090
+            - --health-probe-bind-address=:8082
             - --containerd-socket=/run/containerd/containerd.sock
+            - --node-name=$(NODE_NAME)
           env:
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-          ports:
-            - name: grpc
-              containerPort: 9090
-              protocol: TCP
           readinessProbe:
-            grpc:
-              port: 9090
+            httpGet:
+              path: /readyz
+              port: 8082
             initialDelaySeconds: 2
             periodSeconds: 5
           livenessProbe:
-            grpc:
-              port: 9090
+            httpGet:
+              path: /healthz
+              port: 8082
             initialDelaySeconds: 5
             periodSeconds: 10
           securityContext:

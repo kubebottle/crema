@@ -21,16 +21,25 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// WorkspaceState defines the desired runtime state of a GPUWorkspace.
+// +kubebuilder:validation:Enum=Running;Stopped
+type WorkspaceState string
+
+const (
+	StateRunning WorkspaceState = "Running"
+	StateStopped WorkspaceState = "Stopped"
+)
+
 // Phase represents the lifecycle phase of a GPUWorkspace.
-// +kubebuilder:validation:Enum=Pending;Running;Snapshotting;Suspended;Recreating;Failed
+// +kubebuilder:validation:Enum=Pending;Running;Snapshotting;Stopped;Starting;Failed
 type Phase string
 
 const (
 	PhasePending      Phase = "Pending"
 	PhaseRunning      Phase = "Running"
 	PhaseSnapshotting Phase = "Snapshotting"
-	PhaseSuspended    Phase = "Suspended"
-	PhaseRecreating   Phase = "Recreating"
+	PhaseStopped      Phase = "Stopped"
+	PhaseStarting     Phase = "Starting"
 	PhaseFailed       Phase = "Failed"
 )
 
@@ -66,32 +75,18 @@ type GPUWorkspaceSpec struct {
 	// +optional
 	VolumeClaimTemplates []VolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
 
-	// Suspend requests a snapshot-safe release of the workspace Pod to free GPUs and compute.
-	// On snapshot failure, the Pod is retained rather than entering Suspended.
-	// +kubebuilder:default=false
+	// State expresses the desired lifecycle state ("Running" or "Stopped").
+	// Setting State to "Stopped" gracefully stops the container, commits its rootfs
+	// delta as an immutable OCI image, and deletes the Pod to release GPUs.
+	// On snapshot failure, the source Pod is retained rather than entering Stopped.
+	// +kubebuilder:default=Running
 	// +optional
-	Suspend bool `json:"suspend,omitempty"`
+	State WorkspaceState `json:"state,omitempty"`
 
 	// RegistryRef references a cluster-scoped SnapshotRegistry by name.
 	// Defaults to "default" when omitted.
 	// +optional
 	RegistryRef *corev1.LocalObjectReference `json:"registryRef,omitempty"`
-}
-
-// OperationStatus persists an in-flight suspend/commit operation before
-// mutating external state (agent commit or Pod deletion), enabling crash-safe retries.
-type OperationStatus struct {
-	ID             string `json:"id"`
-	Type           string `json:"type"`  // Suspend
-	Stage          string `json:"stage"` // Committing | Committed
-	SourcePodUID   string `json:"sourcePodUID,omitempty"`
-	SourceImage    string `json:"sourceImage,omitempty"`
-	ContainerID    string `json:"containerID,omitempty"`
-	NodeName       string `json:"nodeName,omitempty"`
-	Generation     int64  `json:"generation,omitempty"`
-	Reason         string `json:"reason,omitempty"`
-	TargetSeq      int64  `json:"targetSeq,omitempty"`
-	CommittedImage string `json:"committedImage,omitempty"`
 }
 
 // GPUWorkspaceStatus defines the observed state of GPUWorkspace.
@@ -116,7 +111,7 @@ type GPUWorkspaceStatus struct {
 	// CurrentImage is the active immutable OCI image reference (base image or latest snapshot).
 	CurrentImage string `json:"currentImage,omitempty"`
 
-	// SnapshotSeq is a monotonic counter used to generate unique OCI tags (rev-1, rev-2, ...).
+	// SnapshotSeq is a monotonic counter used to generate unique OCI tags (rev-1-<uid>, ...).
 	SnapshotSeq int64 `json:"snapshotSeq,omitempty"`
 
 	// AppliedTemplateHash is the hash of spec.template currently running or last applied.
@@ -128,15 +123,15 @@ type GPUWorkspaceStatus struct {
 	// NodeName is the node hosting the current (or last) workspace Pod, used for soft affinity.
 	NodeName string `json:"nodeName,omitempty"`
 
-	// Operation tracks an in-flight snapshot/recreate/suspend operation for crash recovery.
-	Operation *OperationStatus `json:"operation,omitempty"`
+	// ActiveSnapshot names the in-flight WorkspaceSnapshot CR for the current stop or crash recovery.
+	ActiveSnapshot string `json:"activeSnapshot,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=gws
+// +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.spec.state`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
-// +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=`.spec.suspend`
 // +kubebuilder:printcolumn:name="Seq",type=integer,JSONPath=`.status.snapshotSeq`
 // +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

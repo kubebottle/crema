@@ -44,6 +44,11 @@ func WorkspacePVCName(wsName, claimName string) string {
 	return fmt.Sprintf("%s-%s", wsName, claimName)
 }
 
+// WorkspaceSnapshotName returns the deterministic WorkspaceSnapshot CR name for a revision.
+func WorkspaceSnapshotName(wsName string, seq int64) string {
+	return fmt.Sprintf("%s-rev-%d", wsName, seq)
+}
+
 // ComputeTemplateHash hashes spec.template while ignoring containers[0].image so
 // base image immutability is checked separately from template mutations.
 func ComputeTemplateHash(tpl corev1.PodTemplateSpec) (string, error) {
@@ -60,9 +65,13 @@ func ComputeTemplateHash(tpl corev1.PodTemplateSpec) (string, error) {
 }
 
 // BuildWorkspacePod constructs the workspace Pod from spec.template using image
-// for containers[0], binding VolumeClaimTemplates, and injecting soft node
-// affinity toward ws.Status.NodeName when available.
-func BuildWorkspacePod(ws *cremav1alpha1.GPUWorkspace, image, templateHash string) *corev1.Pod {
+// for containers[0], enforcing RestartPolicyNever (so crashes trigger rootfs
+// salvage rather than silent container resets), injecting optional pullSecretName,
+// binding VolumeClaimTemplates, and adding soft node affinity toward ws.Status.NodeName.
+func BuildWorkspacePod(
+	ws *cremav1alpha1.GPUWorkspace,
+	image, templateHash, pullSecretName string,
+) *corev1.Pod {
 	labels := make(map[string]string, len(ws.Spec.Template.Labels)+2)
 	for k, v := range ws.Spec.Template.Labels {
 		labels[k] = v
@@ -79,8 +88,16 @@ func BuildWorkspacePod(ws *cremav1alpha1.GPUWorkspace, image, templateHash strin
 	if len(podSpec.Containers) > 0 {
 		podSpec.Containers[0].Image = image
 	}
+	// Enforce RestartPolicyNever so OOM/crash preserves the exited container's
+	// writable layer for automatic CrashRecovery snapshotting.
+	podSpec.RestartPolicy = corev1.RestartPolicyNever
 
-	// Ensure VolumeClaimTemplates are wired into podSpec.Volumes if not explicitly declared.
+	if pullSecretName != "" && !hasPullSecret(podSpec.ImagePullSecrets, pullSecretName) {
+		podSpec.ImagePullSecrets = append(podSpec.ImagePullSecrets, corev1.LocalObjectReference{
+			Name: pullSecretName,
+		})
+	}
+
 	existingVols := make(map[string]bool, len(podSpec.Volumes))
 	for _, v := range podSpec.Volumes {
 		existingVols[v.Name] = true
@@ -99,7 +116,6 @@ func BuildWorkspacePod(ws *cremav1alpha1.GPUWorkspace, image, templateHash strin
 		})
 	}
 
-	// Inject soft node affinity toward the last known node to reuse cached base layers.
 	if ws.Status.NodeName != "" {
 		injectSoftNodeAffinity(podSpec, ws.Status.NodeName)
 	}
@@ -113,6 +129,15 @@ func BuildWorkspacePod(ws *cremav1alpha1.GPUWorkspace, image, templateHash strin
 		},
 		Spec: *podSpec,
 	}
+}
+
+func hasPullSecret(list []corev1.LocalObjectReference, name string) bool {
+	for _, ref := range list {
+		if ref.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func injectSoftNodeAffinity(podSpec *corev1.PodSpec, nodeName string) {

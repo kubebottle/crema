@@ -44,7 +44,7 @@ help: ## Display this help.
 
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
-	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	$(CONTROLLER_GEN) rbac:roleName=manager-role crd:generateEmbeddedObjectMeta=true webhook paths="./..." output:crd:artifacts:config=config/crd/bases
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -96,10 +96,6 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager cmd/main.go
 
-.PHONY: proto
-proto: ## Generate Go gRPC code from proto/agent.proto.
-	protoc --go_out=. --go_opt=module=github.com/kubebottle/crema --go-grpc_out=. --go-grpc_opt=module=github.com/kubebottle/crema proto/agent.proto
-
 .PHONY: build-agent
 build-agent: fmt vet ## Build crema-agent binary.
 	go build -o bin/crema-agent cmd/agent/main.go
@@ -121,7 +117,9 @@ kind-deploy: ## Cross-compile Linux binaries, build images, import to kind-crema
 		$(CONTAINER_TOOL) exec -i $${node} ctr -n k8s.io images import - < /tmp/crema-kind-imgs.tar; \
 	done; \
 	rm -f /tmp/crema-kind-imgs.tar; \
-	$(KUBECTL) --context kind-$${KIND_CLUSTER_NAME:-crema-dev} apply --server-side -k config/default
+	$(KUBECTL) --context kind-$${KIND_CLUSTER_NAME:-crema-dev} apply --server-side -k config/default; \
+	$(KUBECTL) --context kind-$${KIND_CLUSTER_NAME:-crema-dev} rollout restart deploy/crema-controller-manager ds/crema-agent -n crema-system; \
+	$(KUBECTL) --context kind-$${KIND_CLUSTER_NAME:-crema-dev} rollout status deploy/crema-controller-manager ds/crema-agent -n crema-system --timeout=120s
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
@@ -169,7 +167,7 @@ endif
 
 .PHONY: install
 install: manifests kustomize ## Install CRDs into the K8s cluster specified in ~/.kube/config.
-	$(KUSTOMIZE) build config/crd | $(KUBECTL) apply -f -
+	$(KUSTOMIZE) build config/crd | $(KUBECTL) apply --server-side -f -
 
 .PHONY: uninstall
 uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
@@ -178,7 +176,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
-	$(KUSTOMIZE) build config/default | $(KUBECTL) apply -f -
+	$(KUSTOMIZE) build config/default | $(KUBECTL) apply --server-side -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.

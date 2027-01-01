@@ -30,17 +30,22 @@ import (
 
 var _ = Describe("GPUWorkspace Lifecycle", Ordered, func() {
 	const (
-		wsName = "e2e-workspace"
-		wsNS   = "default"
+		wsNS      = "default"
+		baseImg   = "crema-registry:5000/library/alpine:3.20"
+		mainWS    = "e2e-workspace"
+		sidecarWS = "e2e-sidecar-ws"
+		crashWS   = "e2e-crash-ws"
 	)
 
 	AfterAll(func() {
-		cmd := exec.Command("kubectl", "delete", "gpuworkspace", wsName, "-n", wsNS, "--ignore-not-found=true")
-		_, _ = utils.Run(cmd)
+		for _, name := range []string{mainWS, sidecarWS, crashWS} {
+			cmd := exec.Command("kubectl", "delete", "gpuworkspace", name, "-n", wsNS, "--ignore-not-found=true")
+			_, _ = utils.Run(cmd)
+		}
 	})
 
-	It("persists rootfs mutations and whiteouts across GPU scale and suspend/resume", func() {
-		By("creating GPUWorkspace with 0 GPUs")
+	It("persists rootfs mutations, whiteouts, and template metadata across 0->1 GPU stop/start", func() {
+		By("creating GPUWorkspace with 0 GPUs and template labels/annotations")
 		manifest := fmt.Sprintf(`
 apiVersion: crema.kubebottle.io/v1alpha1
 kind: GPUWorkspace
@@ -48,17 +53,23 @@ metadata:
   name: %s
   namespace: %s
 spec:
-  suspend: false
+  state: Running
   template:
+    metadata:
+      labels:
+        crema.test/team: platform
+      annotations:
+        crema.test/note: preserved
     spec:
+      terminationGracePeriodSeconds: 2
       containers:
         - name: workspace
-          image: alpine:3.20
-          command: ["sleep", "infinity"]
+          image: %s
+          command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
           resources:
             limits:
               nvidia.com/gpu: "0"
-`, wsName, wsNS)
+`, mainWS, wsNS, baseImg)
 		cmd := exec.Command("kubectl", "apply", "-f", "-")
 		cmd.Stdin = strings.NewReader(manifest)
 		_, err := utils.Run(cmd)
@@ -66,45 +77,164 @@ spec:
 
 		By("waiting for GPUWorkspace to reach Running")
 		Eventually(func(g Gomega) {
-			out, err := utils.Run(exec.Command("kubectl", "get", "gws", wsName, "-n", wsNS, "-o", "jsonpath={.status.phase}"))
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", mainWS, "-n", wsNS, "-o", "jsonpath={.status.phase}"))
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(strings.TrimSpace(out)).To(Equal("Running"))
 		}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
-		podName := wsName + "-ws"
+		podName := mainWS + "-ws"
 
-		By("mutating rootfs (install jq, write dotfile, delete /etc/motd for whiteout)")
+		By("verifying template labels, annotations, and RestartPolicyNever propagated to Pod")
+		jsonPath := "jsonpath={.metadata.labels.crema\\.test/team}" +
+			":{.metadata.annotations.crema\\.test/note}:{.spec.restartPolicy}"
+		out, err := utils.Run(exec.Command("kubectl", "get", "pod", podName, "-n", wsNS, "-o", jsonPath))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(out)).To(Equal("platform:preserved:Never"))
+
+		By("mutating rootfs (write file, dotfile, delete /etc/motd for whiteout)")
 		_, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
-			"sh", "-c", "apk add --no-cache jq && echo 'export CREMA_OK=1' > /root/.profile && rm -f /etc/motd"))
+			"sh", "-c", "echo CREMA_DATA=ok > /root/data.txt && echo 'export CREMA_OK=1' > /root/.profile && rm -f /etc/motd"))
 		Expect(err).NotTo(HaveOccurred())
 
-		By("suspending GPUWorkspace before changing GPU allocation (Strategy B)")
-		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", wsName, "-n", wsNS, "--type=merge",
-			"-p", `{"spec":{"suspend":true}}`))
+		By("stopping GPUWorkspace before changing GPU allocation")
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", mainWS, "-n", wsNS, "--type=merge",
+			"-p", `{"spec":{"state":"Stopped"}}`))
 		Expect(err).NotTo(HaveOccurred())
 
 		Eventually(func(g Gomega) {
-			out, err := utils.Run(exec.Command("kubectl", "get", "gws", wsName, "-n", wsNS, "-o", "jsonpath={.status.phase}:{.status.snapshotSeq}"))
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", mainWS, "-n", wsNS,
+				"-o", "jsonpath={.status.phase}:{.status.snapshotSeq}"))
 			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(strings.TrimSpace(out)).To(Equal("Suspended:1"))
-		}, 5*time.Minute, 3*time.Second).Should(Succeed())
+			g.Expect(strings.TrimSpace(out)).To(Equal("Stopped:1"))
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-		By("scaling nvidia.com/gpu to 1 and resuming GPUWorkspace")
-		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", wsName, "-n", wsNS, "--type=json",
-			"-p", `[{"op":"replace","path":"/spec/suspend","value":false},{"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu","value":"1"}]`))
+		By("scaling nvidia.com/gpu to 1 and starting GPUWorkspace")
+		patch := `[{"op":"replace","path":"/spec/state","value":"Running"},` +
+			`{"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu","value":"1"}]`
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", mainWS, "-n", wsNS, "--type=json", "-p", patch))
 		Expect(err).NotTo(HaveOccurred())
 
-		By("waiting for resumed Pod with GPU=1 to reach Running")
 		Eventually(func(g Gomega) {
-			out, err := utils.Run(exec.Command("kubectl", "get", "gws", wsName, "-n", wsNS, "-o", "jsonpath={.status.phase}:{.status.snapshotSeq}"))
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", mainWS, "-n", wsNS,
+				"-o", "jsonpath={.status.phase}:{.status.snapshotSeq}"))
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(strings.TrimSpace(out)).To(Equal("Running:1"))
-		}, 5*time.Minute, 3*time.Second).Should(Succeed())
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
 
-		By("verifying jq, dotfile, and whiteout deletion survived suspend/resize/resume")
-		out, err := utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
-			"sh", "-c", "jq --version && cat /root/.profile && test ! -e /etc/motd && echo WHITEOUT_OK"))
+		By("verifying mutations and whiteout survived stop/resize/start")
+		out, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
+			"sh", "-c", "cat /root/data.txt && cat /root/.profile && test ! -e /etc/motd && echo WHITEOUT_OK"))
 		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(ContainSubstring("CREMA_DATA=ok"))
 		Expect(out).To(ContainSubstring("WHITEOUT_OK"))
+	})
+
+	It("stops and resumes multi-container workspaces when a sidecar sorts before the main container", func() {
+		manifest := fmt.Sprintf(`
+apiVersion: crema.kubebottle.io/v1alpha1
+kind: GPUWorkspace
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  state: Running
+  template:
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: workspace
+          image: %s
+          command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+        - name: aa-sidecar
+          image: %s
+          command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+`, sidecarWS, wsNS, baseImg, baseImg)
+		cmd := exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(manifest)
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", sidecarWS, "-n", wsNS, "-o", "jsonpath={.status.phase}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal("Running"))
+		}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+		podName := sidecarWS + "-ws"
+		_, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "-c", "workspace", "--",
+			"sh", "-c", "echo MAIN_ONLY > /root/main.txt"))
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", sidecarWS, "-n", wsNS, "--type=merge",
+			"-p", `{"spec":{"state":"Stopped"}}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", sidecarWS, "-n", wsNS,
+				"-o", "jsonpath={.status.phase}:{.status.snapshotSeq}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal("Stopped:1"))
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", sidecarWS, "-n", wsNS, "--type=merge",
+			"-p", `{"spec":{"state":"Running"}}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", sidecarWS, "-n", wsNS, "-o", "jsonpath={.status.phase}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal("Running"))
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+		out, err := utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "-c", "workspace", "--",
+			"cat", "/root/main.txt"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(out)).To(Equal("MAIN_ONLY"))
+	})
+
+	It("automatically salvages uncommitted rootfs changes after container crash", func() {
+		manifest := fmt.Sprintf(`
+apiVersion: crema.kubebottle.io/v1alpha1
+kind: GPUWorkspace
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  state: Running
+  template:
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: workspace
+          image: %s
+          command: ["sh", "-c", "trap 'exit 1' TERM; while true; do sleep 1; done"]
+`, crashWS, wsNS, baseImg)
+		cmd := exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(manifest)
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", crashWS, "-n", wsNS, "-o", "jsonpath={.status.phase}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal("Running"))
+		}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+		podName := crashWS + "-ws"
+		_, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
+			"sh", "-c", "echo SALVAGED > /root/important.txt && kill 1"))
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			out, err := utils.Run(exec.Command("kubectl", "get", "gws", crashWS, "-n", wsNS,
+				"-o", "jsonpath={.status.phase}:{.status.snapshotSeq}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal("Running:1"))
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+		out, err := utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
+			"cat", "/root/important.txt"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(out)).To(Equal("SALVAGED"))
 	})
 })

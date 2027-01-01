@@ -19,8 +19,10 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -37,15 +39,22 @@ const (
 	labelPodName       = "io.kubernetes.pod.name"
 	labelPodNamespace  = "io.kubernetes.pod.namespace"
 	labelContainerName = "io.kubernetes.container.name"
+	defaultGracePeriod = 10 * time.Second
 )
 
-// ContainerdCommitter interacts with containerd over its UNIX socket to capture
-// container rootfs deltas and push incremental OCI images.
+type refCountedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// ContainerdCommitter interacts with containerd over its UNIX socket to stop
+// containers cleanly (or inspect already-stopped containers), extract filtered
+// rootfs deltas via DiffService.Compare, and push incremental OCI images.
 type ContainerdCommitter struct {
 	client *containerd.Client
 
-	mu      sync.Mutex
-	opLocks map[string]*sync.Mutex
+	mu             sync.Mutex
+	containerLocks map[string]*refCountedMutex
 }
 
 // NewContainerdCommitter connects to the given containerd socket path.
@@ -55,8 +64,8 @@ func NewContainerdCommitter(socketPath string) (*ContainerdCommitter, error) {
 		return nil, fmt.Errorf("connect containerd %s: %w", socketPath, err)
 	}
 	return &ContainerdCommitter{
-		client:  cli,
-		opLocks: make(map[string]*sync.Mutex),
+		client:         cli,
+		containerLocks: make(map[string]*refCountedMutex),
 	}, nil
 }
 
@@ -68,30 +77,33 @@ func (c *ContainerdCommitter) Close() error {
 	return c.client.Close()
 }
 
-// Version returns the connected containerd daemon version.
-func (c *ContainerdCommitter) Version(ctx context.Context) (string, error) {
-	ver, err := c.client.Version(ctx)
-	if err != nil {
-		return "", err
-	}
-	return ver.Version, nil
-}
-
-func (c *ContainerdCommitter) lockOperation(opID string) func() {
+func (c *ContainerdCommitter) lockContainer(containerID string) func() {
 	c.mu.Lock()
-	l, ok := c.opLocks[opID]
+	entry, ok := c.containerLocks[containerID]
 	if !ok {
-		l = &sync.Mutex{}
-		c.opLocks[opID] = l
+		entry = &refCountedMutex{}
+		c.containerLocks[containerID] = entry
 	}
+	entry.refs++
 	c.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		c.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(c.containerLocks, containerID)
+		}
+		c.mu.Unlock()
+	}
 }
 
-// CommitParams describes a container commit request.
+// CommitParams describes a container stop-then-commit request.
 type CommitParams struct {
-	OperationID      string
+	SnapshotUID      string
+	WorkspaceUID     string
+	Revision         int64
 	Namespace        string
 	PodName          string
 	PodUID           string
@@ -104,7 +116,7 @@ type CommitParams struct {
 	PlainHTTP        bool
 	InsecureSkipTLS  bool
 	DockerConfigJSON []byte
-	KeepQuiesced     bool
+	GracePeriod      time.Duration
 }
 
 // CommitOutcome describes the result of committing and pushing a container delta.
@@ -114,24 +126,25 @@ type CommitOutcome struct {
 	LayerDigest    string
 	LayerSizeBytes int64
 	DiffSummary    string
+	FilteredCount  int
+	Reused         bool
 }
 
-// CommitContainer freezes the container task (if running), extracts the rootfs
-// delta via containerd DiffService.Compare, and builds & pushes the OCI image.
-// On failure, any task paused by this call is resumed immediately so the source Pod
-// remains usable; on success with KeepQuiesced=true, the task stays paused until
-// the controller deletes the Pod.
+// CommitContainer implements stop-then-commit: if the container task is still
+// running (or paused), it sends SIGTERM (with SIGKILL fallback after GracePeriod)
+// and waits for complete exit. Already-stopped/crashed containers are committed
+// directly without signaling. Once quiescent, it computes the diff against the
+// parent snapshot, strips runtime/mount artifacts, asserts parent ChainID, and
+// pushes the incremental OCI image.
 func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParams) (CommitOutcome, error) {
-	if p.OperationID == "" {
-		return CommitOutcome{}, fmt.Errorf("operation_id is required")
-	}
-	unlock := c.lockOperation(p.OperationID)
-	defer unlock()
-
+	started := time.Now()
 	containerID := strings.TrimPrefix(p.ContainerID, "containerd://")
 	if containerID == "" {
 		return CommitOutcome{}, fmt.Errorf("container_id is required")
 	}
+
+	unlock := c.lockContainer(containerID)
+	defer unlock()
 
 	ctx = namespaces.WithNamespace(ctx, k8sNamespace)
 
@@ -147,6 +160,15 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		return CommitOutcome{}, err
 	}
 
+	mountDests := extractMountDestinations(ctx, ctr)
+	grace := p.GracePeriod
+	if grace <= 0 {
+		grace = defaultGracePeriod
+	}
+	if err := stopContainerTask(ctx, ctr, containerID, grace); err != nil {
+		return CommitOutcome{}, err
+	}
+
 	sn := c.client.SnapshotService(info.Snapshotter)
 	stat, err := sn.Stat(ctx, info.SnapshotKey)
 	if err != nil {
@@ -158,33 +180,7 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		parentImageRef = info.Image
 	}
 
-	// Pause running task to ensure filesystem quiescence during diff.Compare.
-	var pausedTask containerd.Task
-	task, err := ctr.Task(ctx, nil)
-	if err == nil {
-		st, stErr := task.Status(ctx)
-		if stErr == nil && st.Status == containerd.Running {
-			if err := task.Pause(ctx); err != nil {
-				return CommitOutcome{}, fmt.Errorf("pause task %s: %w", containerID, err)
-			}
-			pausedTask = task
-		}
-	} else if !errdefs.IsNotFound(err) {
-		return CommitOutcome{}, fmt.Errorf("lookup task %s: %w", containerID, err)
-	}
-
-	// Always resume on error or when KeepQuiesced is false.
-	keepPaused := false
-	defer func() {
-		if pausedTask != nil && !keepPaused {
-			resumeCtx, cancel := context.WithTimeout(namespaces.WithNamespace(context.Background(), k8sNamespace), 10*time.Second)
-			defer cancel()
-			_ = pausedTask.Resume(resumeCtx)
-		}
-	}()
-
-	// Create readonly view of parent snapshot and compute diff against active snapshot.
-	viewKey := fmt.Sprintf("crema-view-%s-%d", p.OperationID, time.Now().UnixNano())
+	viewKey := fmt.Sprintf("crema-view-%s-%d", p.SnapshotUID, time.Now().UnixNano())
 	lowerMounts, err := sn.View(ctx, viewKey, stat.Parent)
 	if err != nil {
 		return CommitOutcome{}, fmt.Errorf("create parent snapshot view: %w", err)
@@ -215,24 +211,26 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		_ = c.client.ContentStore().Delete(delCtx, diffDesc.Digest)
 	}()
 
-	if !p.KeepQuiesced && pausedTask != nil {
-		if err := pausedTask.Resume(ctx); err == nil {
-			pausedTask = nil
-		}
-	}
-
 	ra, err := c.client.ContentStore().ReaderAt(ctx, diffDesc)
 	if err != nil {
 		return CommitOutcome{}, fmt.Errorf("open diff content reader: %w", err)
 	}
 	defer func() { _ = ra.Close() }()
 
-	layer, stats, err := BuildDeltaLayer(content.NewReader(ra), p.Compression)
+	layer, stats, err := BuildFilteredDeltaLayer(content.NewReader(ra), p.Compression, TarFilterOptions{
+		MountDestinations:     mountDests,
+		StripRuntimeArtifacts: true,
+	})
 	if err != nil {
 		return CommitOutcome{}, fmt.Errorf("build delta layer: %w", err)
 	}
 	defer func() { _ = layer.Cleanup() }()
 
+	annotations := map[string]string{
+		AnnotationSnapshotUID:  p.SnapshotUID,
+		AnnotationWorkspaceUID: p.WorkspaceUID,
+		AnnotationRevision:     fmt.Sprintf("%d", p.Revision),
+	}
 	pushRes, err := PushIncrementalImage(ctx, PushOptions{
 		ParentImageRef:        parentImageRef,
 		TargetRepository:      p.TargetRepository,
@@ -240,14 +238,17 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		PlainHTTP:             p.PlainHTTP,
 		InsecureSkipTLSVerify: p.InsecureSkipTLS,
 		DockerConfigJSON:      p.DockerConfigJSON,
+		ExpectedParentChainID: stat.Parent,
+		Annotations:           annotations,
+		HistoryComment:        fmt.Sprintf("crema snapshot rev-%d (%s/%s)", p.Revision, p.Namespace, p.PodName),
 	}, layer)
 	if err != nil {
 		return CommitOutcome{}, fmt.Errorf("push incremental image: %w", err)
 	}
 
-	if p.KeepQuiesced {
-		keepPaused = true
-	}
+	log.Printf("committed container=%s pod=%s/%s digest=%s size=%dB filtered=%d reused=%v diff=%q elapsed=%s",
+		containerID[:min(12, len(containerID))], p.Namespace, p.PodName, pushRes.ImageDigest,
+		pushRes.LayerSizeBytes, layer.FilteredCount(), pushRes.Reused, stats.String(), time.Since(started).Round(time.Millisecond))
 
 	return CommitOutcome{
 		ImageRef:       pushRes.ImageRef,
@@ -255,7 +256,76 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		LayerDigest:    pushRes.LayerDigest,
 		LayerSizeBytes: pushRes.LayerSizeBytes,
 		DiffSummary:    stats.String(),
+		FilteredCount:  layer.FilteredCount(),
+		Reused:         pushRes.Reused,
 	}, nil
+}
+
+func stopContainerTask(ctx context.Context, ctr containerd.Container, containerID string, grace time.Duration) error {
+	task, err := ctr.Task(ctx, nil)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("lookup task %s: %w", containerID, err)
+	}
+	st, err := task.Status(ctx)
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("task status %s: %w", containerID, err)
+	}
+	if st.Status == containerd.Stopped || st.Status == containerd.Created {
+		return nil
+	}
+
+	exitCh, err := task.Wait(ctx)
+	if err != nil {
+		return fmt.Errorf("wait task %s: %w", containerID, err)
+	}
+	if st.Status == containerd.Paused {
+		_ = task.Resume(ctx)
+	}
+	if err := task.Kill(ctx, syscall.SIGTERM); err != nil && !errdefs.IsNotFound(err) {
+		return fmt.Errorf("SIGTERM task %s: %w", containerID, err)
+	}
+
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-exitCh:
+		return nil
+	case <-timer.C:
+		log.Printf("container %s did not exit within %s after SIGTERM, sending SIGKILL", containerID, grace)
+		if err := task.Kill(ctx, syscall.SIGKILL); err != nil && !errdefs.IsNotFound(err) {
+			return fmt.Errorf("SIGKILL task %s: %w", containerID, err)
+		}
+		select {
+		case <-exitCh:
+			return nil
+		case <-time.After(10 * time.Second):
+			return fmt.Errorf("timed out waiting for container %s to stop after SIGKILL", containerID)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func extractMountDestinations(ctx context.Context, ctr containerd.Container) []string {
+	spec, err := ctr.Spec(ctx)
+	if err != nil || spec == nil {
+		return nil
+	}
+	dests := make([]string, 0, len(spec.Mounts))
+	for _, m := range spec.Mounts {
+		if m.Destination != "" && m.Destination != "/" {
+			dests = append(dests, m.Destination)
+		}
+	}
+	return dests
 }
 
 func validateContainerIdentity(labels map[string]string, p CommitParams) error {

@@ -17,12 +17,12 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .spec.state
+      name: State
+      type: string
     - jsonPath: .status.phase
       name: Phase
       type: string
-    - jsonPath: .spec.suspend
-      name: Suspend
-      type: boolean
     - jsonPath: .status.snapshotSeq
       name: Seq
       type: integer
@@ -73,12 +73,17 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
-              suspend:
-                default: false
+              state:
+                default: Running
                 description: |-
-                  Suspend requests a snapshot-safe release of the workspace Pod to free GPUs and compute.
-                  On snapshot failure, the Pod is retained rather than entering Suspended.
-                type: boolean
+                  State expresses the desired lifecycle state ("Running" or "Stopped").
+                  Setting State to "Stopped" gracefully stops the container, commits its rootfs
+                  delta as an immutable OCI image, and deletes the Pod to release GPUs.
+                  On snapshot failure, the source Pod is retained rather than entering Stopped.
+                enum:
+                - Running
+                - Stopped
+                type: string
               template:
                 description: |-
                   Template defines the Pod used to run the workspace (LWS / AIBrix pattern).
@@ -88,6 +93,23 @@ spec:
                     description: |-
                       Standard object's metadata.
                       More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        type: object
+                      finalizers:
+                        items:
+                          type: string
+                        type: array
+                      labels:
+                        additionalProperties:
+                          type: string
+                        type: object
+                      name:
+                        type: string
+                      namespace:
+                        type: string
                     type: object
                   spec:
                     description: |-
@@ -6789,6 +6811,23 @@ spec:
                                         May contain labels and annotations that will be copied into the PVC
                                         when creating it. No other fields are allowed and will be rejected during
                                         validation.
+                                      properties:
+                                        annotations:
+                                          additionalProperties:
+                                            type: string
+                                          type: object
+                                        finalizers:
+                                          items:
+                                            type: string
+                                          type: array
+                                        labels:
+                                          additionalProperties:
+                                            type: string
+                                          type: object
+                                        name:
+                                          type: string
+                                        namespace:
+                                          type: string
                                       type: object
                                     spec:
                                       description: |-
@@ -8341,6 +8380,10 @@ spec:
           status:
             description: GPUWorkspaceStatus defines the observed state of GPUWorkspace.
             properties:
+              activeSnapshot:
+                description: ActiveSnapshot names the in-flight WorkspaceSnapshot
+                  CR for the current stop or crash recovery.
+                type: string
               appliedTemplateHash:
                 description: AppliedTemplateHash is the hash of spec.template currently
                   running or last applied.
@@ -8426,47 +8469,14 @@ spec:
                   processed by the controller.
                 format: int64
                 type: integer
-              operation:
-                description: Operation tracks an in-flight snapshot/recreate/suspend
-                  operation for crash recovery.
-                properties:
-                  committedImage:
-                    type: string
-                  containerID:
-                    type: string
-                  generation:
-                    format: int64
-                    type: integer
-                  id:
-                    type: string
-                  nodeName:
-                    type: string
-                  reason:
-                    type: string
-                  sourceImage:
-                    type: string
-                  sourcePodUID:
-                    type: string
-                  stage:
-                    type: string
-                  targetSeq:
-                    format: int64
-                    type: integer
-                  type:
-                    type: string
-                required:
-                - id
-                - stage
-                - type
-                type: object
               phase:
                 description: Phase is the current high-level lifecycle phase.
                 enum:
                 - Pending
                 - Running
                 - Snapshotting
-                - Suspended
-                - Recreating
+                - Stopped
+                - Starting
                 - Failed
                 type: string
               podName:
@@ -8475,7 +8485,7 @@ spec:
                 type: string
               snapshotSeq:
                 description: SnapshotSeq is a monotonic counter used to generate unique
-                  OCI tags (rev-1, rev-2, ...).
+                  OCI tags (rev-1-<uid>, ...).
                 format: int64
                 type: integer
             type: object
