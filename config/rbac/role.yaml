@@ -16,6 +16,7 @@ rules:
   resources:
   - persistentvolumeclaims
   - pods
+  - services
   verbs:
   - create
   - delete

@@ -111,12 +111,19 @@ type WorkspaceSnapshotSpec struct {
 	// GracePeriodSeconds bounds graceful SIGTERM waiting before SIGKILL when stopping a running container.
 	// +optional
 	GracePeriodSeconds *int64 `json:"gracePeriodSeconds,omitempty"`
+
+	// CheckpointMode specifies the requested checkpoint mode ("Filesystem", "CUDACheckpoint", or "Auto").
+	// +optional
+	CheckpointMode string `json:"checkpointMode,omitempty"`
 }
 
 // WorkspaceSnapshotStatus records the progress and immutable result of a snapshot request.
 type WorkspaceSnapshotStatus struct {
 	// Phase is the current phase of the snapshot job.
 	Phase SnapshotPhase `json:"phase,omitempty"`
+
+	// CheckpointMethod records the actual method executed ("Filesystem" or "CUDACheckpoint").
+	CheckpointMethod string `json:"checkpointMethod,omitempty"`
 
 	// Attempts counts how many times the node agent has attempted this snapshot.
 	Attempts int32 `json:"attempts,omitempty"`

@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -64,15 +65,30 @@ func ComputeTemplateHash(tpl corev1.PodTemplateSpec) (string, error) {
 	return hex.EncodeToString(sum[:8]), nil
 }
 
-// BuildWorkspacePod constructs the workspace Pod from spec.template using image
-// for containers[0], enforcing RestartPolicyNever (so crashes trigger rootfs
-// salvage rather than silent container resets), injecting optional pullSecretName,
-// binding VolumeClaimTemplates, and adding soft node affinity toward ws.Status.NodeName.
+// BuildWorkspacePod constructs the rank-0 workspace Pod from spec.template.
+// For single-replica workspaces (default), the Pod name stays <ws>-ws for full
+// backward compatibility.
 func BuildWorkspacePod(
 	ws *cremav1alpha1.GPUWorkspace,
 	image, templateHash, pullSecretName string,
 ) *corev1.Pod {
-	labels := make(map[string]string, len(ws.Spec.Template.Labels)+2)
+	return BuildWorkspacePodForRank(ws, image, templateHash, pullSecretName, 0)
+}
+
+// BuildWorkspacePodForRank constructs the workspace Pod for the given rank index,
+// enforcing RestartPolicyNever (so crashes trigger rootfs salvage rather than
+// silent container resets), injecting optional pullSecretName, binding
+// VolumeClaimTemplates, adding soft node affinity toward ws.Status.NodeName,
+// wiring multi-replica DNS/rank env vars when replicas > 1, and applying
+// scheduling (Kueue / KAI / Volcano) and RDMA / InfiniBand decorators.
+func BuildWorkspacePodForRank(
+	ws *cremav1alpha1.GPUWorkspace,
+	image, templateHash, pullSecretName string,
+	rank int32,
+) *corev1.Pod {
+	replicas := effectiveReplicas(ws)
+
+	labels := make(map[string]string, len(ws.Spec.Template.Labels)+3)
 	for k, v := range ws.Spec.Template.Labels {
 		labels[k] = v
 	}
@@ -120,15 +136,35 @@ func BuildWorkspacePod(
 		injectSoftNodeAffinity(podSpec, ws.Status.NodeName)
 	}
 
-	return &corev1.Pod{
+	podName := WorkspacePodNameForRank(ws.Name, replicas, rank)
+	if replicas > 1 {
+		headlessSvc := WorkspaceHeadlessServiceName(ws.Name)
+		podSpec.Hostname = podName
+		podSpec.Subdomain = headlessSvc
+		labels[labelRankKey] = strconv.Itoa(int(rank))
+		if len(podSpec.Containers) > 0 {
+			masterAddr := fmt.Sprintf("%s.%s.%s.svc.cluster.local",
+				WorkspacePodNameForRank(ws.Name, replicas, 0), headlessSvc, ws.Namespace)
+			setEnvIfMissing(&podSpec.Containers[0], "CREMA_RANK", strconv.Itoa(int(rank)))
+			setEnvIfMissing(&podSpec.Containers[0], "CREMA_WORLD_SIZE", strconv.Itoa(int(replicas)))
+			setEnvIfMissing(&podSpec.Containers[0], "CREMA_MASTER_ADDR", masterAddr)
+		}
+	}
+
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        WorkspacePodName(ws.Name),
+			Name:        podName,
 			Namespace:   ws.Namespace,
 			Labels:      labels,
 			Annotations: annotations,
 		},
 		Spec: *podSpec,
 	}
+
+	applySchedulingSpec(ws, pod)
+	applyNetworkSpec(ws, pod)
+
+	return pod
 }
 
 func hasPullSecret(list []corev1.LocalObjectReference, name string) bool {

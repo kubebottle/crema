@@ -41,7 +41,148 @@ const (
 	PhaseStopped      Phase = "Stopped"
 	PhaseStarting     Phase = "Starting"
 	PhaseFailed       Phase = "Failed"
+
+	// QuotaStateActive indicates workspace Pods currently hold scheduler/queue quota.
+	QuotaStateActive = "Active"
+	// QuotaStateReleased indicates workspace Pods have been deleted and quota is released.
+	QuotaStateReleased = "Released"
 )
+
+// CheckpointMode selects how container state is captured on stop/recovery.
+// +kubebuilder:validation:Enum=Filesystem;CUDACheckpoint;Auto
+type CheckpointMode string
+
+const (
+	CheckpointModeFilesystem     CheckpointMode = "Filesystem"
+	CheckpointModeCUDACheckpoint CheckpointMode = "CUDACheckpoint"
+	CheckpointModeAuto           CheckpointMode = "Auto"
+)
+
+// SchedulingBackend selects the Kubernetes batch/AI scheduler integration.
+// +kubebuilder:validation:Enum=Default;Kueue;KAI;Volcano
+type SchedulingBackend string
+
+const (
+	SchedulingBackendDefault SchedulingBackend = "Default"
+	SchedulingBackendKueue   SchedulingBackend = "Kueue"
+	SchedulingBackendKAI     SchedulingBackend = "KAI"
+	SchedulingBackendVolcano SchedulingBackend = "Volcano"
+)
+
+// CheckpointSpec configures pluggable process/GPU checkpointing via cuda-checkpoint and CRIU.
+type CheckpointSpec struct {
+	// Mode selects the checkpointing strategy: Filesystem (default), CUDACheckpoint, or Auto.
+	// Auto probes cuda-checkpoint and CRIU availability and falls back to Filesystem when unavailable.
+	// +kubebuilder:default=Filesystem
+	// +optional
+	Mode CheckpointMode `json:"mode,omitempty"`
+
+	// CUDACheckpointBin overrides the path or binary name for NVIDIA cuda-checkpoint.
+	// +optional
+	CUDACheckpointBin string `json:"cudaCheckpointBin,omitempty"`
+
+	// CRIUBin overrides the path or binary name for CRIU.
+	// +optional
+	CRIUBin string `json:"criuBin,omitempty"`
+
+	// FallbackToFilesystem allows falling back to OCI rootfs delta capture when
+	// cuda-checkpoint/CRIU is unavailable on the hosting node. Defaults to true.
+	// +kubebuilder:default=true
+	// +optional
+	FallbackToFilesystem *bool `json:"fallbackToFilesystem,omitempty"`
+
+	// StoragePath sets the node-local directory used to store CRIU checkpoint images.
+	// +optional
+	StoragePath string `json:"storagePath,omitempty"`
+}
+
+// GangSchedulingSpec configures gang / pod-group scheduling for multi-replica workspaces.
+type GangSchedulingSpec struct {
+	// Enabled turns on pod-group gang scheduling metadata injection.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// MinMember specifies the minimum number of Pods required to admit the gang.
+	// Defaults to the workspace replica count when unset.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MinMember int32 `json:"minMember,omitempty"`
+
+	// PodGroupName overrides the generated pod-group name (defaults to workspace name).
+	// +optional
+	PodGroupName string `json:"podGroupName,omitempty"`
+}
+
+// WorkspaceSchedulingSpec configures unified scheduler integration (Kueue, KAI, or Volcano).
+type WorkspaceSchedulingSpec struct {
+	// Backend selects the scheduling backend ("Default", "Kueue", "KAI", or "Volcano").
+	// +kubebuilder:default=Default
+	// +optional
+	Backend SchedulingBackend `json:"backend,omitempty"`
+
+	// QueueName sets the target scheduler queue name.
+	// +optional
+	QueueName string `json:"queueName,omitempty"`
+
+	// SchedulerName overrides spec.template.spec.schedulerName.
+	// Auto-defaults to "kai-scheduler" for KAI and "volcano" for Volcano.
+	// +optional
+	SchedulerName string `json:"schedulerName,omitempty"`
+
+	// PriorityClassName sets spec.template.spec.priorityClassName.
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+
+	// Gang configures gang / pod-group admission metadata.
+	// +optional
+	Gang *GangSchedulingSpec `json:"gang,omitempty"`
+}
+
+// RDMASpec configures InfiniBand / RDMA device allocation and NCCL networking defaults.
+type RDMASpec struct {
+	// Enabled activates RDMA resource requests, security capabilities, and optional NCCL env vars.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// ResourceName specifies the RDMA extended resource key.
+	// +kubebuilder:default="rdma/rdma_shared_device_a"
+	// +optional
+	ResourceName string `json:"resourceName,omitempty"`
+
+	// Count specifies how many RDMA resources to request and limit per Pod.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	Count int32 `json:"count,omitempty"`
+
+	// IPCLock adds the IPC_LOCK Linux capability to containers[0]. Defaults to true.
+	// +kubebuilder:default=true
+	// +optional
+	IPCLock *bool `json:"ipcLock,omitempty"`
+
+	// HostIPC enables spec.hostIPC on workspace Pods for shared memory RDMA transports.
+	// +optional
+	HostIPC bool `json:"hostIPC,omitempty"`
+
+	// NetworkAttachment sets the Multus k8s.v1.cni.cncf.io/networks annotation value.
+	// +optional
+	NetworkAttachment string `json:"networkAttachment,omitempty"`
+
+	// NCCLSocketIfname sets NCCL_SOCKET_IFNAME when InjectNCCLEnv is true.
+	// +optional
+	NCCLSocketIfname string `json:"ncclSocketIfname,omitempty"`
+
+	// InjectNCCLEnv injects non-overwriting NCCL/UCX InfiniBand environment variables.
+	// +optional
+	InjectNCCLEnv bool `json:"injectNCCLEnv,omitempty"`
+}
+
+// WorkspaceNetworkSpec configures high-speed interconnect settings for workspace Pods.
+type WorkspaceNetworkSpec struct {
+	// RDMA configures InfiniBand / RoCE RDMA device access.
+	// +optional
+	RDMA *RDMASpec `json:"rdma,omitempty"`
+}
 
 // VolumeClaimMetadata defines metadata for an operator-managed PVC template.
 type VolumeClaimMetadata struct {
@@ -94,6 +235,26 @@ type GPUWorkspaceSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	RebaseInterval int32 `json:"rebaseInterval,omitempty"`
+
+	// Replicas specifies the number of gang-scheduled workspace Pods.
+	// Defaults to 1 (single Pod named <workspace>-ws for full backward compatibility).
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	Replicas *int32 `json:"replicas,omitempty"`
+
+	// Checkpoint optionally configures pluggable CUDA-checkpoint/CRIU process checkpointing.
+	// +optional
+	Checkpoint *CheckpointSpec `json:"checkpoint,omitempty"`
+
+	// Scheduling optionally configures Kueue, KAI Scheduler, or Volcano queue & gang scheduling.
+	// +optional
+	Scheduling *WorkspaceSchedulingSpec `json:"scheduling,omitempty"`
+
+	// Network optionally configures InfiniBand / RDMA resources and NCCL environment defaults.
+	// +optional
+	Network *WorkspaceNetworkSpec `json:"network,omitempty"`
 }
 
 // GPUWorkspaceStatus defines the observed state of GPUWorkspace.
@@ -128,7 +289,7 @@ type GPUWorkspaceStatus struct {
 	// AppliedTemplateHash is the hash of spec.template currently running or last applied.
 	AppliedTemplateHash string `json:"appliedTemplateHash,omitempty"`
 
-	// PodName is the name of the currently active workspace Pod.
+	// PodName is the name of the currently active workspace Pod (rank 0 for multi-replica).
 	PodName string `json:"podName,omitempty"`
 
 	// NodeName is the node hosting the current (or last) workspace Pod, used for soft affinity.
@@ -136,6 +297,12 @@ type GPUWorkspaceStatus struct {
 
 	// ActiveSnapshot names the in-flight WorkspaceSnapshot CR for the current stop or crash recovery.
 	ActiveSnapshot string `json:"activeSnapshot,omitempty"`
+
+	// QuotaState tracks scheduler/queue quota consumption ("Active" or "Released").
+	QuotaState string `json:"quotaState,omitempty"`
+
+	// ReadyReplicas reports the number of Ready workspace Pods.
+	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
 }
 
 // +kubebuilder:object:root=true

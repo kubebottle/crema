@@ -1,0 +1,53 @@
+apiVersion: crema.kubebottle.io/v1alpha1
+kind: GPUWorkspace
+metadata:
+  name: kai-gang-ib-training
+spec:
+  state: Running
+  replicas: 2
+  checkpoint:
+    mode: Auto
+    fallbackToFilesystem: true
+  scheduling:
+    backend: KAI
+    queueName: research-h100-queue
+    priorityClassName: training-high
+    gang:
+      enabled: true
+      minMember: 2
+  network:
+    rdma:
+      enabled: true
+      resourceName: rdma/rdma_shared_device_a
+      count: 1
+      ipcLock: true
+      hostIPC: true
+      networkAttachment: ib-sriov-network
+      ncclSocketIfname: ib0
+      injectNCCLEnv: true
+  template:
+    spec:
+      runtimeClassName: nvidia
+      containers:
+        - name: workspace
+          image: nvcr.io/nvidia/pytorch:24.09-py3
+          command: ["/bin/sh", "-c"]
+          args:
+            - sleep infinity
+          resources:
+            requests:
+              cpu: "16"
+              memory: "128Gi"
+              nvidia.com/gpu: "4"
+            limits:
+              cpu: "32"
+              memory: "256Gi"
+              nvidia.com/gpu: "4"
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: "64Gi"

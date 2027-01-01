@@ -69,6 +69,10 @@ spec:
                 description: BaseImageRef is the original base image reference used
                   when Rebase is true.
                 type: string
+              checkpointMode:
+                description: CheckpointMode specifies the requested checkpoint mode
+                  ("Filesystem", "CUDACheckpoint", or "Auto").
+                type: string
               compression:
                 default: zstd
                 description: Compression selects the delta layer compression codec
@@ -158,6 +162,10 @@ spec:
               baseChainID:
                 description: BaseChainID reports the observed initial base image snapshot
                   ChainID.
+                type: string
+              checkpointMethod:
+                description: CheckpointMethod records the actual method executed ("Filesystem"
+                  or "CUDACheckpoint").
                 type: string
               completedAt:
                 description: CompletedAt records when the snapshot reached Succeeded

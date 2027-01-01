@@ -57,6 +57,84 @@ spec:
           spec:
             description: GPUWorkspaceSpec defines the desired state of GPUWorkspace.
             properties:
+              checkpoint:
+                description: Checkpoint optionally configures pluggable CUDA-checkpoint/CRIU
+                  process checkpointing.
+                properties:
+                  criuBin:
+                    description: CRIUBin overrides the path or binary name for CRIU.
+                    type: string
+                  cudaCheckpointBin:
+                    description: CUDACheckpointBin overrides the path or binary name
+                      for NVIDIA cuda-checkpoint.
+                    type: string
+                  fallbackToFilesystem:
+                    default: true
+                    description: |-
+                      FallbackToFilesystem allows falling back to OCI rootfs delta capture when
+                      cuda-checkpoint/CRIU is unavailable on the hosting node. Defaults to true.
+                    type: boolean
+                  mode:
+                    default: Filesystem
+                    description: |-
+                      Mode selects the checkpointing strategy: Filesystem (default), CUDACheckpoint, or Auto.
+                      Auto probes cuda-checkpoint and CRIU availability and falls back to Filesystem when unavailable.
+                    enum:
+                    - Filesystem
+                    - CUDACheckpoint
+                    - Auto
+                    type: string
+                  storagePath:
+                    description: StoragePath sets the node-local directory used to
+                      store CRIU checkpoint images.
+                    type: string
+                type: object
+              network:
+                description: Network optionally configures InfiniBand / RDMA resources
+                  and NCCL environment defaults.
+                properties:
+                  rdma:
+                    description: RDMA configures InfiniBand / RoCE RDMA device access.
+                    properties:
+                      count:
+                        default: 1
+                        description: Count specifies how many RDMA resources to request
+                          and limit per Pod.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      enabled:
+                        description: Enabled activates RDMA resource requests, security
+                          capabilities, and optional NCCL env vars.
+                        type: boolean
+                      hostIPC:
+                        description: HostIPC enables spec.hostIPC on workspace Pods
+                          for shared memory RDMA transports.
+                        type: boolean
+                      injectNCCLEnv:
+                        description: InjectNCCLEnv injects non-overwriting NCCL/UCX
+                          InfiniBand environment variables.
+                        type: boolean
+                      ipcLock:
+                        default: true
+                        description: IPCLock adds the IPC_LOCK Linux capability to
+                          containers[0]. Defaults to true.
+                        type: boolean
+                      ncclSocketIfname:
+                        description: NCCLSocketIfname sets NCCL_SOCKET_IFNAME when
+                          InjectNCCLEnv is true.
+                        type: string
+                      networkAttachment:
+                        description: NetworkAttachment sets the Multus k8s.v1.cni.cncf.io/networks
+                          annotation value.
+                        type: string
+                      resourceName:
+                        default: rdma/rdma_shared_device_a
+                        description: ResourceName specifies the RDMA extended resource
+                          key.
+                        type: string
+                    type: object
+                type: object
               rebaseInterval:
                 description: |-
                   RebaseInterval optionally triggers a cumulative diff against the original base
@@ -81,6 +159,60 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              replicas:
+                default: 1
+                description: |-
+                  Replicas specifies the number of gang-scheduled workspace Pods.
+                  Defaults to 1 (single Pod named <workspace>-ws for full backward compatibility).
+                format: int32
+                maximum: 64
+                minimum: 1
+                type: integer
+              scheduling:
+                description: Scheduling optionally configures Kueue, KAI Scheduler,
+                  or Volcano queue & gang scheduling.
+                properties:
+                  backend:
+                    default: Default
+                    description: Backend selects the scheduling backend ("Default",
+                      "Kueue", "KAI", or "Volcano").
+                    enum:
+                    - Default
+                    - Kueue
+                    - KAI
+                    - Volcano
+                    type: string
+                  gang:
+                    description: Gang configures gang / pod-group admission metadata.
+                    properties:
+                      enabled:
+                        description: Enabled turns on pod-group gang scheduling metadata
+                          injection.
+                        type: boolean
+                      minMember:
+                        description: |-
+                          MinMember specifies the minimum number of Pods required to admit the gang.
+                          Defaults to the workspace replica count when unset.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      podGroupName:
+                        description: PodGroupName overrides the generated pod-group
+                          name (defaults to workspace name).
+                        type: string
+                    type: object
+                  priorityClassName:
+                    description: PriorityClassName sets spec.template.spec.priorityClassName.
+                    type: string
+                  queueName:
+                    description: QueueName sets the target scheduler queue name.
+                    type: string
+                  schedulerName:
+                    description: |-
+                      SchedulerName overrides spec.template.spec.schedulerName.
+                      Auto-defaults to "kai-scheduler" for KAI and "volcano" for Volcano.
+                    type: string
+                type: object
               state:
                 default: Running
                 description: |-
@@ -8494,8 +8626,16 @@ spec:
                 type: string
               podName:
                 description: PodName is the name of the currently active workspace
-                  Pod.
+                  Pod (rank 0 for multi-replica).
                 type: string
+              quotaState:
+                description: QuotaState tracks scheduler/queue quota consumption ("Active"
+                  or "Released").
+                type: string
+              readyReplicas:
+                description: ReadyReplicas reports the number of Ready workspace Pods.
+                format: int32
+                type: integer
               snapshotSeq:
                 description: SnapshotSeq is a monotonic counter used to generate unique
                   OCI tags (rev-1-<uid>, ...).

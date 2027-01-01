@@ -33,6 +33,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cremav1alpha1 "github.com/kubebottle/crema/api/v1alpha1"
+	"github.com/kubebottle/crema/internal/agent/checkpoint"
 )
 
 const (
@@ -51,9 +52,10 @@ type Committer interface {
 // and executes two-phase stop-then-commit snapshots without any inbound network port.
 type WorkspaceSnapshotReconciler struct {
 	client.Client
-	APIReader client.Reader
-	Committer Committer
-	NodeName  string
+	APIReader    client.Reader
+	Committer    Committer
+	Checkpointer checkpoint.ProcessCheckpointer
+	NodeName     string
 }
 
 // Reconcile drives a WorkspaceSnapshot through Phase 1 (Capture -> Captured, freeing GPU early)
@@ -90,12 +92,23 @@ func (r *WorkspaceSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			log.Error(err, "snapshot phase-1 verification failed", "snapshot", req.NamespacedName)
 			return r.markFailed(ctx, req.NamespacedName, err)
 		}
+		checkpointMethod, fallbackNote, err := r.resolveCheckpointMethod(ctx, &snap)
+		if err != nil {
+			log.Error(err, "checkpoint mode unavailable", "snapshot", req.NamespacedName)
+			return r.markFailed(ctx, req.NamespacedName, err)
+		}
+		startMsg := "stopping container and capturing filtered delta"
+		if fallbackNote != "" {
+			log.Info("falling back to Filesystem checkpoint", "snapshot", req.NamespacedName, "reason", fallbackNote)
+			startMsg = fallbackNote
+		}
 		if err := r.updateStatus(ctx, req.NamespacedName, func(s *cremav1alpha1.WorkspaceSnapshot) {
 			now := metav1.Now()
 			s.Status.Phase = cremav1alpha1.SnapshotPhaseCapturing
+			s.Status.CheckpointMethod = checkpointMethod
 			s.Status.Attempts++
 			s.Status.StartedAt = &now
-			s.Status.Message = "stopping container and capturing filtered delta"
+			s.Status.Message = startMsg
 		}); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -118,6 +131,7 @@ func (r *WorkspaceSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		stagingPath = capOut.StagingPath
 		if err := r.updateStatus(ctx, req.NamespacedName, func(s *cremav1alpha1.WorkspaceSnapshot) {
 			s.Status.Phase = cremav1alpha1.SnapshotPhaseCaptured
+			s.Status.CheckpointMethod = checkpointMethod
 			s.Status.StagingPath = capOut.StagingPath
 			s.Status.LayerDigest = capOut.LayerDigest
 			s.Status.LayerSizeBytes = capOut.LayerSizeBytes
@@ -164,6 +178,53 @@ func (r *WorkspaceSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			outcome.ImageDigest, outcome.FilteredCount, outcome.Rebased, outcome.Reused)
 	})
 	return ctrl.Result{}, err
+}
+
+func (r *WorkspaceSnapshotReconciler) resolveCheckpointMethod(
+	ctx context.Context, snap *cremav1alpha1.WorkspaceSnapshot,
+) (string, string, error) {
+	mode := cremav1alpha1.CheckpointMode(snap.Spec.CheckpointMode)
+	fallbackToFS := true
+
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var ws cremav1alpha1.GPUWorkspace
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: snap.Namespace, Name: snap.Spec.WorkspaceName}, &ws); err == nil {
+		if ws.Spec.Checkpoint != nil {
+			if mode == "" && ws.Spec.Checkpoint.Mode != "" {
+				mode = ws.Spec.Checkpoint.Mode
+			}
+			if ws.Spec.Checkpoint.FallbackToFilesystem != nil {
+				fallbackToFS = *ws.Spec.Checkpoint.FallbackToFilesystem
+			}
+		}
+	}
+
+	if mode == "" || mode == cremav1alpha1.CheckpointModeFilesystem {
+		return string(cremav1alpha1.CheckpointModeFilesystem), "", nil
+	}
+
+	if mode != cremav1alpha1.CheckpointModeCUDACheckpoint && mode != cremav1alpha1.CheckpointModeAuto {
+		return "", "", fmt.Errorf("unsupported checkpoint mode %q", mode)
+	}
+
+	var availErr error
+	if r.Checkpointer == nil {
+		availErr = fmt.Errorf("no ProcessCheckpointer configured")
+	} else {
+		availErr = r.Checkpointer.Available(ctx)
+	}
+	if availErr == nil {
+		return r.Checkpointer.Name(), "", nil
+	}
+
+	if mode == cremav1alpha1.CheckpointModeAuto || fallbackToFS {
+		note := fmt.Sprintf("cuda-checkpoint unavailable (%v); falling back to Filesystem", availErr)
+		return string(cremav1alpha1.CheckpointModeFilesystem), note, nil
+	}
+	return "", "", fmt.Errorf("checkpoint mode %q requires cuda-checkpoint/CRIU: %w", mode, availErr)
 }
 
 func (r *WorkspaceSnapshotReconciler) updateStatus(

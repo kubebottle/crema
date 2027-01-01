@@ -34,6 +34,7 @@ import (
 
 	cremav1alpha1 "github.com/kubebottle/crema/api/v1alpha1"
 	"github.com/kubebottle/crema/internal/agent"
+	"github.com/kubebottle/crema/internal/agent/checkpoint"
 )
 
 var (
@@ -112,10 +113,11 @@ func main() {
 	}
 
 	if err := (&agent.WorkspaceSnapshotReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Committer: committer,
-		NodeName:  nodeName,
+		Client:       mgr.GetClient(),
+		APIReader:    mgr.GetAPIReader(),
+		Committer:    committer,
+		Checkpointer: checkpoint.NewCUDACRIUCheckpointer(checkpoint.CUDACRIUOptions{}),
+		NodeName:     nodeName,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to setup WorkspaceSnapshot controller")
 		os.Exit(1)

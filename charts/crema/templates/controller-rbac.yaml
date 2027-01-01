@@ -24,7 +24,7 @@ rules:
     resources: ["events"]
     verbs: ["create", "patch"]
   - apiGroups: [""]
-    resources: ["persistentvolumeclaims", "pods"]
+    resources: ["persistentvolumeclaims", "pods", "services"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: ["crema.kubebottle.io"]
     resources: ["gpuworkspaces", "workspacesnapshots"]

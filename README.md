@@ -14,6 +14,12 @@
 
 Declarative GPU Workspace management for Kubernetes.
 
+## Demo Video
+
+[![Watch the crema demo video](assets/demo/crema-poster.png)](assets/demo/crema-promo.mp4)
+
+Direct video link: [assets/demo/crema-promo.mp4](assets/demo/crema-promo.mp4)
+
 ## Why
 
 In GPU development environments, users routinely install Python packages, tweak dotfiles, and keep local tools in the container's root filesystem. On standard Kubernetes, changing GPU counts (e.g. `0 → 1 → 4` GPUs), suspending to release idle GPUs, or rescheduling a Pod wipes that writable layer clean.
@@ -27,6 +33,8 @@ In GPU development environments, users routinely install Python packages, tweak 
 - **Crash Salvage (Stop-then-Commit)**: Workspace Pods run with `RestartPolicy: Never` so OOM/crash exits preserve the writable layer for automatic `CrashRecovery` snapshotting instead of silently resetting the container.
 - **Zero Inbound Agent Ports**: Each node's `crema-agent` watches node-scoped `WorkspaceSnapshot` CRs directly over Kubernetes RBAC (no unauthenticated gRPC port), verifies Pod/Workspace ownership, derives `<repo>/<namespace>/<name>:rev-<seq>-<uid>` locally, filters runtime/mount/NVIDIA placeholders, and commits idempotently with platform-aware `ChainID` checks.
 - **Prometheus Observability**: First-class controller and node-agent metrics for phase transitions, snapshot outcomes, capture/publish latency histograms, delta layer sizes, rebases, and local parent cache hit rates — with optional `ServiceMonitor` manifests in the Helm chart.
+- **Pluggable `cuda-checkpoint` / CRIU Interface**: Optional `spec.checkpoint.mode` (`Filesystem` | `CUDACheckpoint` | `Auto`) implements NVIDIA's 4-step `cuda-checkpoint` + CRIU lock/checkpoint/dump protocol with automatic `unlock` rollback and clean `Auto` fallback to OCI delta capture on CPU-only/`kind` nodes.
+- **Unified Scheduling, Gang Multi-Replica & RDMA/IB**: Built-in decorators for **Kueue** (including `status.quotaState: Active → Released` + `QuotaReleased` event on `Stopped`), **KAI Scheduler**, and **Volcano** gang pod-groups; multi-replica headless Service DNS (`<ws>-headless`) with `CREMA_RANK`/`CREMA_WORLD_SIZE`/`CREMA_MASTER_ADDR`; and InfiniBand/RDMA resource, `IPC_LOCK`, Multus, and non-overwriting NCCL/UCX injection.
 - **Orthogonal Storage**: Rootfs environment deltas are persisted as incremental `zstd` OCI layers; large datasets, code, and model weights stay on PVCs (`spec.volumeClaimTemplates`).
 - **Kubernetes Native**: Uses standard `corev1.PodTemplateSpec` (supporting `/dev/shm` `emptyDir`, `runtimeClassName`, probes, and secrets), `containerd` `DiffService.Compare`, and standard OCI registries.
 

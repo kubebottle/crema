@@ -50,11 +50,15 @@ flowchart TB
 - **`spec.volumeClaimTemplates`** (`[]VolumeClaimTemplate`, optional): Creates and retains PVCs across `Stopped` and Pod recreation.
 - **`spec.registryRef`** (`*LocalObjectReference`, optional): Cluster-scoped `SnapshotRegistry` (defaults to `"default"`).
 - **`spec.rebaseInterval`** (`int32`, optional, `0` disables): Every `N` revisions, attempts a cumulative diff against `status.baseChainID` (when present locally on the node) to reset the OCI layer chain back to `base + 1`.
-- **`status`**: `phase` (`Pending` | `Running` | `Snapshotting` | `Stopped` | `Starting` | `Failed`), `conditions`, `observedGeneration`, `baseImage`, `baseImageDigest`, `baseChainID`, `currentImage`, `snapshotSeq`, `appliedTemplateHash`, `podName`, `nodeName`, `activeSnapshot`.
+- **`spec.replicas`** (`*int32`, default `1`, range `1..64`): Gang replica count. Single-replica workspaces keep the Pod name `<ws>-ws`; multi-replica workspaces create headless Service `<ws>-headless`, indexed Pods `<ws>-ws-0 .. <ws>-ws-(N-1)` with `CREMA_RANK`, `CREMA_WORLD_SIZE`, and `CREMA_MASTER_ADDR`, snapshot rank 0 on stop, and delete all replica Pods together once `Captured`.
+- **`spec.checkpoint`** (`*CheckpointSpec`, optional): Configures pluggable GPU/process checkpointing (`mode`: `Filesystem` | `CUDACheckpoint` | `Auto`, `cudaCheckpointBin`, `criuBin`, `fallbackToFilesystem`, `storagePath`).
+- **`spec.scheduling`** (`*WorkspaceSchedulingSpec`, optional): Unified integration for **Kueue** (`kueue.x-k8s.io/queue-name` + pod-group metadata), **KAI Scheduler** (`schedulerName: kai-scheduler`, `kai.scheduler/queue`, gang annotations), and **Volcano** (`schedulerName: volcano`, queue/group annotations), plus `priorityClassName`.
+- **`spec.network.rdma`** (`*RDMASpec`, optional): Adds RDMA extended resource requests/limits (default `rdma/rdma_shared_device_a`), `IPC_LOCK` capability (default `true`), `hostIPC`, Multus `k8s.v1.cni.cncf.io/networks`, and non-overwriting `NCCL_IB_DISABLE`/`NCCL_SOCKET_IFNAME`/`UCX_TLS` env vars.
+- **`status`**: `phase` (`Pending` | `Running` | `Snapshotting` | `Stopped` | `Starting` | `Failed`), `conditions`, `observedGeneration`, `baseImage`, `baseImageDigest`, `baseChainID`, `currentImage`, `snapshotSeq`, `appliedTemplateHash`, `podName`, `nodeName`, `activeSnapshot`, `quotaState` (`Active` | `Released`), `readyReplicas`.
 
 ### `WorkspaceSnapshot` (`wsnap`, namespaced)
-- **`spec`**: `workspaceName`, `workspaceUID`, `podName`, `podUID`, `containerName`, `containerID`, `nodeName`, `parentImageRef`, `baseImageRef`, `baseChainID`, `rebase`, `targetSeq`, `registryRef`, `compression` (`zstd` | `gzip`), `reason` (`Stop` | `CrashRecovery`), `gracePeriodSeconds`.
-- **`status`**: `phase` (`Pending` | `Capturing` | `Captured` | `Succeeded` | `Failed`), `attempts`, `stagingPath`, `baseChainID`, `rebased`, `imageRef`, `imageDigest`, `layerDigest`, `layerSizeBytes`, `diffSummary`, `message`, `startedAt`, `completedAt`.
+- **`spec`**: `workspaceName`, `workspaceUID`, `podName`, `podUID`, `containerName`, `containerID`, `nodeName`, `parentImageRef`, `baseImageRef`, `baseChainID`, `rebase`, `targetSeq`, `registryRef`, `compression` (`zstd` | `gzip`), `reason` (`Stop` | `CrashRecovery`), `gracePeriodSeconds`, `checkpointMode`.
+- **`status`**: `phase` (`Pending` | `Capturing` | `Captured` | `Succeeded` | `Failed`), `checkpointMethod` (`Filesystem` | `CUDACheckpoint`), `attempts`, `stagingPath`, `baseChainID`, `rebased`, `imageRef`, `imageDigest`, `layerDigest`, `layerSizeBytes`, `diffSummary`, `message`, `startedAt`, `completedAt`.
 
 ### `SnapshotRegistry` (`sreg`, cluster-scoped)
 - **`spec`**: `repository`, `secretRef`, `plainHTTP`, `insecureSkipTLSVerify`. Same-namespace `secretRef` is also auto-injected into workspace Pod `imagePullSecrets`.
@@ -125,6 +129,12 @@ sequenceDiagram
 6. **Idempotency & Optimistic Concurrency**:
    - Every published manifest carries `crema.kubebottle.io/snapshot-uid`, `workspace-uid`, `revision`, and `parent-digest`. Retries check the target tag annotation and skip re-uploading if already published.
    - `WorkspaceSnapshotReconciler` wraps all status writes in `retry.RetryOnConflict`.
+7. **Pluggable `cuda-checkpoint` / CRIU Protocol (`internal/agent/checkpoint`)**:
+   - Defines `ProcessCheckpointer`, injectable `ExecRunner`, and `Registry`.
+   - `CUDACRIUCheckpointer` runs `cuda-checkpoint --action lock` → `cuda-checkpoint --action checkpoint` → `criu dump --shell-job --leave-stopped`, automatically executing `cuda-checkpoint --action unlock` rollback if checkpoint or dump fails. Restore reverses the sequence (`criu restore` → `cuda-checkpoint --action restore` → `unlock`).
+   - In `Auto` mode (or when `fallbackToFilesystem: true`), unavailable binaries degrade cleanly to `checkpointMethod: Filesystem` so CPU-only and `kind` clusters keep working.
+8. **Kueue Quota-Release Closed Loop & Gang Multi-Replica**:
+   - `status.quotaState` tracks `Active` while workspace Pods exist and transitions immediately to `Released` (emitting a `QuotaReleased` Event) once Pods are deleted on `Stopped` (`Captured` / `Stopped`), releasing Kueue/gang GPUs together.
 
 ---
 
