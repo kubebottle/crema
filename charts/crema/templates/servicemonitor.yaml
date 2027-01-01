@@ -1,0 +1,58 @@
+{{- if .Values.serviceMonitor.enabled }}
+{{- if .Values.controller.metrics.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "crema.fullname" . }}-controller-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  endpoints:
+    - path: /metrics
+      port: {{ ternary "https" "http" .Values.controller.metrics.secure }}
+      scheme: {{ ternary "https" "http" .Values.controller.metrics.secure }}
+      interval: {{ .Values.serviceMonitor.interval }}
+      {{- with .Values.serviceMonitor.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+      {{- if .Values.controller.metrics.secure }}
+      bearerTokenFile: {{ .Values.serviceMonitor.bearerTokenFile }}
+      tlsConfig:
+        insecureSkipVerify: {{ .Values.serviceMonitor.insecureSkipVerify }}
+      {{- end }}
+  selector:
+    matchLabels:
+      {{- include "crema.controller.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- if .Values.agent.metrics.enabled }}
+{{- if .Values.controller.metrics.enabled }}
+---
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "crema.fullname" . }}-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  endpoints:
+    - path: /metrics
+      port: metrics
+      scheme: http
+      interval: {{ .Values.serviceMonitor.interval }}
+      {{- with .Values.serviceMonitor.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+  selector:
+    matchLabels:
+      {{- include "crema.agent.selectorLabels" . | nindent 6 }}
+{{- end }}
+{{- end }}

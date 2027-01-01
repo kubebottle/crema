@@ -48,12 +48,15 @@ func init() {
 
 func main() {
 	var (
+		metricsAddr      string
 		probeAddr        string
 		containerdSocket string
 		nodeName         string
 		stagingDir       string
 		minFreeBytes     uint64
 	)
+	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8083",
+		"The address the metrics endpoint binds to. Use 0 to disable.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8082", "Health probe bind address")
 	flag.StringVar(&containerdSocket, "containerd-socket", "/run/containerd/containerd.sock", "Path to containerd socket")
 	flag.StringVar(&nodeName, "node-name", os.Getenv("NODE_NAME"), "Kubernetes node name")
@@ -81,7 +84,7 @@ func main() {
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
-		Metrics:                metricsserver.Options{BindAddress: "0"},
+		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
 		Cache: cache.Options{
 			ByObject: map[client.Object]cache.ByObject{

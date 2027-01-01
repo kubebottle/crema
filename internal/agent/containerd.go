@@ -185,6 +185,7 @@ type CommitOutcome struct {
 	ObservedBaseChainID string
 	Rebased             bool
 	Reused              bool
+	LocalParentHit      bool
 }
 
 // CaptureContainer stops the container (if running), checks staging disk space,
@@ -405,6 +406,7 @@ func (c *ContainerdCommitter) PublishStaged(ctx context.Context, p CommitParams,
 		ObservedBaseChainID: meta.ObservedBaseChainID,
 		Rebased:             meta.Rebased,
 		Reused:              pushRes.Reused,
+		LocalParentHit:      localParent != nil,
 	}, nil
 }
 

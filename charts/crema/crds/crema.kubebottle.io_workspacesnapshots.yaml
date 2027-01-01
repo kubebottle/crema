@@ -1,0 +1,216 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.17.2
+  name: workspacesnapshots.crema.kubebottle.io
+spec:
+  group: crema.kubebottle.io
+  names:
+    kind: WorkspaceSnapshot
+    listKind: WorkspaceSnapshotList
+    plural: workspacesnapshots
+    shortNames:
+    - wsnap
+    singular: workspacesnapshot
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.nodeName
+      name: Node
+      type: string
+    - jsonPath: .status.attempts
+      name: Attempts
+      type: integer
+    - jsonPath: .status.imageDigest
+      name: ImageDigest
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: WorkspaceSnapshot represents a node-local snapshot operation
+          for a GPUWorkspace Pod.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              WorkspaceSnapshotSpec defines a single node-local stop-then-commit snapshot request.
+              The node-level crema-agent independently verifies ownership and derives the target repository
+              from the SnapshotRegistry and GPUWorkspace rather than trusting request-supplied targets.
+            properties:
+              baseChainID:
+                description: BaseChainID is the containerd snapshot ChainID of the
+                  original base image.
+                type: string
+              baseImageRef:
+                description: BaseImageRef is the original base image reference used
+                  when Rebase is true.
+                type: string
+              compression:
+                default: zstd
+                description: Compression selects the delta layer compression codec
+                  ("zstd" or "gzip").
+                type: string
+              containerID:
+                description: ContainerID is the containerd container ID (with or without
+                  containerd:// prefix).
+                type: string
+              containerName:
+                description: ContainerName is the locked name of the primary container
+                  to commit.
+                type: string
+              gracePeriodSeconds:
+                description: GracePeriodSeconds bounds graceful SIGTERM waiting before
+                  SIGKILL when stopping a running container.
+                format: int64
+                type: integer
+              nodeName:
+                description: NodeName is the Kubernetes node hosting the target container.
+                type: string
+              parentImageRef:
+                description: ParentImageRef is the immutable or base image reference
+                  the container started from.
+                type: string
+              podName:
+                description: PodName is the name of the target workspace Pod.
+                type: string
+              podUID:
+                description: PodUID is the UID of the target workspace Pod.
+                type: string
+              reason:
+                description: Reason records why this snapshot was triggered ("Stop"
+                  or "CrashRecovery").
+                type: string
+              rebase:
+                description: Rebase requests a cumulative diff against BaseChainID
+                  when available locally.
+                type: boolean
+              registryRef:
+                description: RegistryRef references the cluster-scoped SnapshotRegistry
+                  to push into.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              targetSeq:
+                description: TargetSeq is the monotonic revision sequence assigned
+                  to this snapshot.
+                format: int64
+                minimum: 1
+                type: integer
+              workspaceName:
+                description: WorkspaceName is the name of the owning GPUWorkspace
+                  in the same namespace.
+                type: string
+              workspaceUID:
+                description: WorkspaceUID is the UID of the owning GPUWorkspace.
+                type: string
+            required:
+            - containerID
+            - containerName
+            - nodeName
+            - podName
+            - podUID
+            - targetSeq
+            - workspaceName
+            - workspaceUID
+            type: object
+          status:
+            description: WorkspaceSnapshotStatus records the progress and immutable
+              result of a snapshot request.
+            properties:
+              attempts:
+                description: Attempts counts how many times the node agent has attempted
+                  this snapshot.
+                format: int32
+                type: integer
+              baseChainID:
+                description: BaseChainID reports the observed initial base image snapshot
+                  ChainID.
+                type: string
+              completedAt:
+                description: CompletedAt records when the snapshot reached Succeeded
+                  or terminal Failed.
+                format: date-time
+                type: string
+              diffSummary:
+                description: DiffSummary summarizes added/modified/deleted entries
+                  in the delta layer.
+                type: string
+              imageDigest:
+                description: ImageDigest is the OCI manifest digest (sha256:...).
+                type: string
+              imageRef:
+                description: ImageRef is the immutable digest-pinned OCI image reference
+                  after push.
+                type: string
+              layerDigest:
+                description: LayerDigest is the compressed delta layer digest (sha256:...).
+                type: string
+              layerSizeBytes:
+                description: LayerSizeBytes is the compressed delta layer size in
+                  bytes.
+                format: int64
+                type: integer
+              message:
+                description: Message holds human-readable progress or error details.
+                type: string
+              phase:
+                description: Phase is the current phase of the snapshot job.
+                enum:
+                - Pending
+                - Capturing
+                - Captured
+                - Succeeded
+                - Failed
+                type: string
+              rebased:
+                description: Rebased reports whether this snapshot was computed against
+                  the base snapshot instead of its parent layer.
+                type: boolean
+              stagingPath:
+                description: StagingPath holds the node-local staged delta layer path
+                  written during Phase 1 (Capture).
+                type: string
+              startedAt:
+                description: StartedAt records when the agent started the most recent
+                  attempt.
+                format: date-time
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

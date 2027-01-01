@@ -175,6 +175,7 @@ func (r *GPUWorkspaceReconciler) reconcileDelete(
 		}
 		return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, nil
 	}
+	workspaceSnapshotSeq.DeleteLabelValues(ws.Namespace, ws.Name)
 	controllerutil.RemoveFinalizer(ws, workspaceFinalizer)
 	return ctrl.Result{}, r.Update(ctx, ws)
 }
@@ -183,7 +184,7 @@ func (r *GPUWorkspaceReconciler) reconcileStopped(
 	ctx context.Context, ws *cremav1alpha1.GPUWorkspace, pod *corev1.Pod, templateHash string,
 ) (ctrl.Result, error) {
 	if pod == nil {
-		ws.Status.Phase = cremav1alpha1.PhaseStopped
+		setPhase(ws, cremav1alpha1.PhaseStopped)
 		ws.Status.PodName = ""
 		ws.Status.AppliedTemplateHash = templateHash
 		ws.Status.ObservedGeneration = ws.Generation
@@ -200,7 +201,7 @@ func (r *GPUWorkspaceReconciler) reconcileStopped(
 	if err := r.deletePodWithUID(ctx, pod); err != nil {
 		return ctrl.Result{}, err
 	}
-	ws.Status.Phase = cremav1alpha1.PhaseSnapshotting
+	setPhase(ws, cremav1alpha1.PhaseSnapshotting)
 	return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, r.Status().Update(ctx, ws)
 }
 
@@ -240,19 +241,19 @@ func (r *GPUWorkspaceReconciler) reconcileRunning(
 		if err := r.deletePodWithUID(ctx, pod); err != nil {
 			return ctrl.Result{}, err
 		}
-		ws.Status.Phase = cremav1alpha1.PhaseStarting
+		setPhase(ws, cremav1alpha1.PhaseStarting)
 		return ctrl.Result{RequeueAfter: requeueAfterDeleteWait}, r.Status().Update(ctx, ws)
 	}
 
 	if isPodReady(pod) {
-		ws.Status.Phase = cremav1alpha1.PhaseRunning
+		setPhase(ws, cremav1alpha1.PhaseRunning)
 		ws.Status.AppliedTemplateHash = templateHash
 		ws.Status.ObservedGeneration = ws.Generation
 		setCondition(ws, condTypeReady, metav1.ConditionTrue, "PodReady", "workspace Pod is Ready")
 		setCondition(ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "workspace is healthy")
 	} else {
 		if ws.Status.Phase == "" {
-			ws.Status.Phase = cremav1alpha1.PhasePending
+			setPhase(ws, cremav1alpha1.PhasePending)
 		}
 		setCondition(ws, condTypeReady, metav1.ConditionFalse, "PodNotReady",
 			fmt.Sprintf("Pod phase is %s", pod.Status.Phase))
@@ -264,9 +265,9 @@ func (r *GPUWorkspaceReconciler) createPodAndUpdateStatus(
 	ctx context.Context, ws *cremav1alpha1.GPUWorkspace, templateHash string,
 ) (ctrl.Result, error) {
 	if ws.Status.Phase == cremav1alpha1.PhaseStopped || ws.Status.Phase == cremav1alpha1.PhaseStarting {
-		ws.Status.Phase = cremav1alpha1.PhaseStarting
+		setPhase(ws, cremav1alpha1.PhaseStarting)
 	} else {
-		ws.Status.Phase = cremav1alpha1.PhasePending
+		setPhase(ws, cremav1alpha1.PhasePending)
 	}
 	pullSecret := r.resolvePullSecretName(ctx, ws)
 	pod := BuildWorkspacePod(ws, ws.Status.CurrentImage, templateHash, pullSecret)
@@ -349,7 +350,7 @@ func (r *GPUWorkspaceReconciler) startSnapshot(
 		return ctrl.Result{}, err
 	}
 
-	ws.Status.Phase = cremav1alpha1.PhaseSnapshotting
+	setPhase(ws, cremav1alpha1.PhaseSnapshotting)
 	ws.Status.ActiveSnapshot = snapName
 	setCondition(ws, condTypeReady, metav1.ConditionFalse, "Snapshotting",
 		fmt.Sprintf("waiting for WorkspaceSnapshot %s (%s)", snapName, reason))
@@ -404,7 +405,8 @@ func (r *GPUWorkspaceReconciler) reconcileActiveSnapshot(
 					return ctrl.Result{}, err
 				}
 				ws.Status.ActiveSnapshot = ""
-				ws.Status.Phase = cremav1alpha1.PhaseRunning
+				setPhase(ws, cremav1alpha1.PhaseRunning)
+				recordSnapshotResult(snap.Spec.Reason, snapshotResultCancelled)
 				setCondition(ws, condTypeReady, metav1.ConditionTrue, "StopCancelled", "stop cancelled before commit began")
 				return ctrl.Result{}, r.Status().Update(ctx, ws)
 			}
@@ -415,12 +417,13 @@ func (r *GPUWorkspaceReconciler) reconcileActiveSnapshot(
 			_ = r.Delete(ctx, &snap)
 			ws.Status.ActiveSnapshot = ""
 			ws.Status.PodName = ""
+			recordSnapshotResult(snap.Spec.Reason, snapshotResultPodLost)
 			setCondition(ws, condTypeSnapshotReady, metav1.ConditionFalse, "SourcePodLost",
 				"source Pod disappeared before snapshot completed")
 			if desiredState(ws) == cremav1alpha1.StateStopped {
-				ws.Status.Phase = cremav1alpha1.PhaseStopped
+				setPhase(ws, cremav1alpha1.PhaseStopped)
 			} else {
-				ws.Status.Phase = cremav1alpha1.PhaseStarting
+				setPhase(ws, cremav1alpha1.PhaseStarting)
 			}
 			return ctrl.Result{}, r.Status().Update(ctx, ws)
 		}
@@ -439,6 +442,11 @@ func (r *GPUWorkspaceReconciler) finalizeSucceededSnapshot(
 		ws.Status.CurrentImage = snap.Status.ImageRef
 		if ws.Status.BaseChainID == "" && snap.Status.BaseChainID != "" {
 			ws.Status.BaseChainID = snap.Status.BaseChainID
+		}
+		workspaceSnapshotSeq.WithLabelValues(ws.Namespace, ws.Name).Set(float64(snap.Spec.TargetSeq))
+		recordSnapshotResult(snap.Spec.Reason, snapshotResultSucceeded)
+		if snap.Status.Rebased {
+			workspaceRebasesTotal.Inc()
 		}
 		setCondition(ws, condTypeSnapshotReady, metav1.ConditionTrue, "Committed",
 			fmt.Sprintf("committed %s (%s)", snap.Status.ImageDigest, snap.Status.DiffSummary))
@@ -463,10 +471,10 @@ func (r *GPUWorkspaceReconciler) finalizeSucceededSnapshot(
 	ws.Status.AppliedTemplateHash = templateHash
 	ws.Status.ObservedGeneration = ws.Generation
 	if desiredState(ws) == cremav1alpha1.StateStopped {
-		ws.Status.Phase = cremav1alpha1.PhaseStopped
+		setPhase(ws, cremav1alpha1.PhaseStopped)
 		setCondition(ws, condTypeReady, metav1.ConditionFalse, "Stopped", "workspace stopped after snapshot")
 	} else {
-		ws.Status.Phase = cremav1alpha1.PhaseStarting
+		setPhase(ws, cremav1alpha1.PhaseStarting)
 		setCondition(ws, condTypeReady, metav1.ConditionFalse, "Starting", "recreating workspace Pod from snapshot")
 	}
 	return ctrl.Result{}, r.Status().Update(ctx, ws)
@@ -481,7 +489,11 @@ func (r *GPUWorkspaceReconciler) handleFailedSnapshot(
 	if snap.Status.Attempts < agent.MaxSnapshotAttempts {
 		return ctrl.Result{}, nil
 	}
-	ws.Status.Phase = cremav1alpha1.PhaseFailed
+	alreadyFailed := ws.Status.Phase == cremav1alpha1.PhaseFailed
+	setPhase(ws, cremav1alpha1.PhaseFailed)
+	if !alreadyFailed {
+		recordSnapshotResult(snap.Spec.Reason, snapshotResultFailed)
+	}
 	setCondition(ws, condTypeSnapshotReady, metav1.ConditionFalse, "CommitFailed", snap.Status.Message)
 	setCondition(ws, condTypeDegraded, metav1.ConditionTrue, "SnapshotFailed", snap.Status.Message)
 	r.recordEvent(ws, corev1.EventTypeWarning, "SnapshotFailed", snap.Status.Message)
@@ -490,7 +502,7 @@ func (r *GPUWorkspaceReconciler) handleFailedSnapshot(
 		snap.Spec.Reason == cremav1alpha1.SnapshotReasonStop &&
 		isContainerStillRunning(pod, snap.Spec.ContainerName) {
 		ws.Status.ActiveSnapshot = ""
-		ws.Status.Phase = cremav1alpha1.PhaseRunning
+		setPhase(ws, cremav1alpha1.PhaseRunning)
 		setCondition(ws, condTypeReady, metav1.ConditionTrue, "StopAborted", "aborted failed stop after state returned to Running")
 	}
 	return ctrl.Result{}, r.Status().Update(ctx, ws)

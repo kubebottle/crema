@@ -19,6 +19,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -99,10 +100,19 @@ func (r *WorkspaceSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			return ctrl.Result{}, err
 		}
 
+		captureStart := time.Now()
 		capOut, err := r.Committer.CaptureContainer(ctx, params)
 		if err != nil {
+			agentSnapshotDurationSeconds.WithLabelValues(snapshotPhaseCapture, agentSnapshotResultError).
+				Observe(time.Since(captureStart).Seconds())
 			log.Error(err, "CaptureContainer failed", "snapshot", req.NamespacedName)
 			return r.markFailed(ctx, req.NamespacedName, err)
+		}
+		agentSnapshotDurationSeconds.WithLabelValues(snapshotPhaseCapture, agentSnapshotResultOK).
+			Observe(time.Since(captureStart).Seconds())
+		agentSnapshotLayerBytes.Observe(float64(capOut.LayerSizeBytes))
+		if capOut.Rebased {
+			agentSnapshotRebasedTotal.Inc()
 		}
 
 		stagingPath = capOut.StagingPath
@@ -126,11 +136,17 @@ func (r *WorkspaceSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		log.Error(err, "snapshot phase-2 verification failed", "snapshot", req.NamespacedName)
 		return r.markFailed(ctx, req.NamespacedName, err)
 	}
+	publishStart := time.Now()
 	outcome, err := r.Committer.PublishStaged(ctx, params, stagingPath)
 	if err != nil {
+		agentSnapshotDurationSeconds.WithLabelValues(snapshotPhasePublish, agentSnapshotResultError).
+			Observe(time.Since(publishStart).Seconds())
 		log.Error(err, "PublishStaged failed", "snapshot", req.NamespacedName)
 		return r.markFailed(ctx, req.NamespacedName, err)
 	}
+	agentSnapshotDurationSeconds.WithLabelValues(snapshotPhasePublish, agentSnapshotResultOK).
+		Observe(time.Since(publishStart).Seconds())
+	agentLocalParentHitsTotal.WithLabelValues(strconv.FormatBool(outcome.LocalParentHit)).Inc()
 
 	err = r.updateStatus(ctx, req.NamespacedName, func(s *cremav1alpha1.WorkspaceSnapshot) {
 		done := metav1.Now()

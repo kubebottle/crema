@@ -23,10 +23,15 @@ spec:
           image: crema-agent:latest
           imagePullPolicy: IfNotPresent
           args:
+            - --metrics-bind-address=:8083
             - --health-probe-bind-address=:8082
             - --containerd-socket=/run/containerd/containerd.sock
             - --node-name=$(NODE_NAME)
             - --staging-dir=/var/lib/crema/staging
+          ports:
+            - name: metrics
+              containerPort: 8083
+              protocol: TCP
           env:
             - name: NODE_NAME
               valueFrom:

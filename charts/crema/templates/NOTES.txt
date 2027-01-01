@@ -1,0 +1,26 @@
+crema has been installed into namespace {{ .Release.Namespace }}.
+
+1. Verify the controller and node agents are running:
+   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+{{- if not .Values.defaultRegistry.enabled }}
+
+2. Create a SnapshotRegistry (default name: "default") before creating GPUWorkspaces:
+   cat <<EOF | kubectl apply -f -
+   apiVersion: crema.kubebottle.io/v1alpha1
+   kind: SnapshotRegistry
+   metadata:
+     name: default
+   spec:
+     repository: registry.crema-system.svc:5000/workspaces
+     plainHTTP: true
+   EOF
+{{- else }}
+
+2. Default SnapshotRegistry "{{ .Values.defaultRegistry.name }}" has been configured:
+   repository: {{ .Values.defaultRegistry.repository }}
+{{- end }}
+
+3. Create a GPUWorkspace and monitor it:
+   kubectl get gws -w
+   kubectl get wsnap -w

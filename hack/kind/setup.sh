@@ -59,6 +59,11 @@ fi
 
 echo "==> Applying default SnapshotRegistry (${REGISTRY_NAME}:5000/workspaces)"
 kubectl --context "kind-${CLUSTER_NAME}" apply --server-side -f config/crd/bases/
+kubectl --context "kind-${CLUSTER_NAME}" wait --for=condition=Established \
+  crd/gpuworkspaces.crema.kubebottle.io \
+  crd/snapshotregistries.crema.kubebottle.io \
+  crd/workspacesnapshots.crema.kubebottle.io \
+  --timeout=60s
 cat <<EOF | kubectl --context "kind-${CLUSTER_NAME}" apply -f -
 apiVersion: crema.kubebottle.io/v1alpha1
 kind: SnapshotRegistry

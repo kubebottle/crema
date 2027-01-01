@@ -159,6 +159,16 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default > dist/install.yaml
 
+.PHONY: helm-sync-crds
+helm-sync-crds: manifests ## Sync generated CRDs into the Helm chart crds/ directory.
+	mkdir -p charts/crema/crds
+	cp config/crd/bases/*.yaml charts/crema/crds/
+
+.PHONY: helm-lint
+helm-lint: ## Lint and render-check the Helm chart.
+	$(HELM) lint charts/crema
+	$(HELM) template crema charts/crema --set serviceMonitor.enabled=true --set defaultRegistry.enabled=true >/dev/null
+
 ##@ Deployment
 
 ifndef ignore-not-found
@@ -192,6 +202,7 @@ $(LOCALBIN):
 ## Tool Binaries
 KUBECTL ?= kubectl
 KIND ?= kind
+HELM ?= helm
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest

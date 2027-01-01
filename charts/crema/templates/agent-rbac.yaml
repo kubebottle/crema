@@ -1,0 +1,49 @@
+{{- if .Values.serviceAccount.agent.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "crema.agent.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+    {{- include "crema.agent.selectorLabels" . | nindent 4 }}
+  {{- with .Values.serviceAccount.agent.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "crema.fullname" . }}-agent-role
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["workspacesnapshots"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["workspacesnapshots/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["gpuworkspaces", "snapshotregistries"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods", "secrets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "crema.fullname" . }}-agent-rolebinding
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "crema.fullname" . }}-agent-role
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crema.agent.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}

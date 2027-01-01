@@ -1,0 +1,16 @@
+apiVersion: v2
+name: crema
+description: Declarative GPU Workspace management for Kubernetes with incremental OCI rootfs snapshots
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+home: https://github.com/kubebottle/crema
+sources:
+  - https://github.com/kubebottle/crema
+keywords:
+  - kubernetes
+  - gpu
+  - workspace
+  - containerd
+  - oci
+  - snapshot

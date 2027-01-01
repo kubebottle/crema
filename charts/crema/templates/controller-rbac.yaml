@@ -1,0 +1,123 @@
+{{- if .Values.serviceAccount.controller.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "crema.controller.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+    {{- include "crema.controller.selectorLabels" . | nindent 4 }}
+  {{- with .Values.serviceAccount.controller.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "crema.fullname" . }}-manager-role
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims", "pods"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["gpuworkspaces", "workspacesnapshots"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["gpuworkspaces/finalizers"]
+    verbs: ["update"]
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["gpuworkspaces/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["snapshotregistries"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["crema.kubebottle.io"]
+    resources: ["workspacesnapshots/status"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "crema.fullname" . }}-manager-rolebinding
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "crema.fullname" . }}-manager-role
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crema.controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "crema.fullname" . }}-leader-election-role
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "crema.fullname" . }}-leader-election-rolebinding
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "crema.fullname" . }}-leader-election-role
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crema.controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if and .Values.controller.metrics.enabled .Values.controller.metrics.secure }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "crema.fullname" . }}-metrics-auth-role
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "crema.fullname" . }}-metrics-auth-rolebinding
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "crema.fullname" . }}-metrics-auth-role
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crema.controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

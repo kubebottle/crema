@@ -1,0 +1,19 @@
+{{- if .Values.defaultRegistry.enabled }}
+apiVersion: crema.kubebottle.io/v1alpha1
+kind: SnapshotRegistry
+metadata:
+  name: {{ .Values.defaultRegistry.name }}
+  labels:
+    {{- include "crema.labels" . | nindent 4 }}
+spec:
+  repository: {{ .Values.defaultRegistry.repository | quote }}
+  plainHTTP: {{ .Values.defaultRegistry.plainHTTP }}
+  insecureSkipTLSVerify: {{ .Values.defaultRegistry.insecureSkipTLSVerify }}
+  {{- if .Values.defaultRegistry.secretRef.name }}
+  secretRef:
+    name: {{ .Values.defaultRegistry.secretRef.name | quote }}
+    {{- if .Values.defaultRegistry.secretRef.namespace }}
+    namespace: {{ .Values.defaultRegistry.secretRef.namespace | quote }}
+    {{- end }}
+  {{- end }}
+{{- end }}

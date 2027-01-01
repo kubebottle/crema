@@ -1,0 +1,89 @@
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+serviceAccount:
+  controller:
+    create: true
+    name: ""
+    annotations: {}
+  agent:
+    create: true
+    name: ""
+    annotations: {}
+
+controller:
+  replicaCount: 1
+  image:
+    repository: ghcr.io/kubebottle/crema-controller
+    tag: ""
+    pullPolicy: IfNotPresent
+  leaderElect: true
+  healthProbePort: 8081
+  metrics:
+    enabled: true
+    port: 8443
+    secure: true
+  extraArgs: []
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+  podAnnotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+agent:
+  image:
+    repository: ghcr.io/kubebottle/crema-agent
+    tag: ""
+    pullPolicy: IfNotPresent
+  containerdSocket: /run/containerd/containerd.sock
+  stagingDir: /var/lib/crema/staging
+  stagingSizeLimit: 10Gi
+  minFreeBytes: 268435456
+  healthProbePort: 8082
+  metrics:
+    enabled: true
+    port: 8083
+  extraArgs: []
+  resources: {}
+  podAnnotations: {}
+  securityContext:
+    privileged: true
+  nodeSelector: {}
+  tolerations:
+    - operator: Exists
+  affinity: {}
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: ""
+  labels: {}
+  insecureSkipVerify: true
+  bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+
+defaultRegistry:
+  enabled: false
+  name: default
+  repository: registry.crema-system.svc:5000/workspaces
+  plainHTTP: true
+  insecureSkipTLSVerify: false
+  secretRef:
+    name: ""
+    namespace: ""

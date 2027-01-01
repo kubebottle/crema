@@ -4,6 +4,12 @@
 
 # crema
 
+[![Lint](https://github.com/kubebottle/crema/actions/workflows/lint.yml/badge.svg)](https://github.com/kubebottle/crema/actions/workflows/lint.yml)
+[![Tests](https://github.com/kubebottle/crema/actions/workflows/test.yml/badge.svg)](https://github.com/kubebottle/crema/actions/workflows/test.yml)
+[![E2E Tests](https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml/badge.svg)](https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/kubebottle/crema)](go.mod)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 > *Crema is the thin golden layer on top of an espresso — just like the thin writable filesystem layer sitting on top of a heavy GPU base image.*
 
 Declarative GPU Workspace management for Kubernetes.
@@ -16,8 +22,11 @@ In GPU development environments, users routinely install Python packages, tweak 
 
 - **Stateful GPU Scaling**: Stop your workspace to save its rootfs, change GPU allocation (`0 ↔ 1 ↔ 4`), and start again with all installed packages and dotfiles intact.
 - **Stop & Start (`spec.state`)**: Release expensive GPU resources when idle (`spec.state: Stopped`) and restart from the latest committed OCI image (`spec.state: Running`).
+- **Two-Phase Capture & Early GPU Release**: `crema-agent` stops the container, persists the filtered `zstd` delta locally (`Phase: Captured`), and signals the controller to delete the Pod immediately — releasing GPUs while Phase 2 publishes to the OCI registry in the background.
+- **Local Parent Loading & Periodic Rebase**: Phase 2 reads parent image layers directly from `containerd`'s local `ContentStore` before falling back to the remote registry. Setting `spec.rebaseInterval` periodically computes a cumulative diff against the original base snapshot so the OCI layer chain stays bounded at `base + 1`.
 - **Crash Salvage (Stop-then-Commit)**: Workspace Pods run with `RestartPolicy: Never` so OOM/crash exits preserve the writable layer for automatic `CrashRecovery` snapshotting instead of silently resetting the container.
 - **Zero Inbound Agent Ports**: Each node's `crema-agent` watches node-scoped `WorkspaceSnapshot` CRs directly over Kubernetes RBAC (no unauthenticated gRPC port), verifies Pod/Workspace ownership, derives `<repo>/<namespace>/<name>:rev-<seq>-<uid>` locally, filters runtime/mount/NVIDIA placeholders, and commits idempotently with platform-aware `ChainID` checks.
+- **Prometheus Observability**: First-class controller and node-agent metrics for phase transitions, snapshot outcomes, capture/publish latency histograms, delta layer sizes, rebases, and local parent cache hit rates — with optional `ServiceMonitor` manifests in the Helm chart.
 - **Orthogonal Storage**: Rootfs environment deltas are persisted as incremental `zstd` OCI layers; large datasets, code, and model weights stay on PVCs (`spec.volumeClaimTemplates`).
 - **Kubernetes Native**: Uses standard `corev1.PodTemplateSpec` (supporting `/dev/shm` `emptyDir`, `runtimeClassName`, probes, and secrets), `containerd` `DiffService.Compare`, and standard OCI registries.
 
@@ -34,6 +43,44 @@ The controller owns **desired state**; the node agent captures **filesystem stat
 - **Rootfs state** lives in incremental OCI images (file-level diffs, including `.wh.*` whiteouts for deleted files).
 - **Persistent data** stays on PVCs and is not included in rootfs snapshots.
 - **Stop/start restarts processes**; it persists the filesystem environment, not RAM, running processes, or CUDA contexts.
+
+## Install with Helm
+
+Install `crema` (CRDs, controller, node agent DaemonSet, RBAC, and metrics services) with the chart at [charts/crema](charts/crema):
+
+```bash
+helm install crema ./charts/crema \
+  --namespace crema-system --create-namespace \
+  --set defaultRegistry.enabled=true \
+  --set defaultRegistry.repository=registry.crema-system.svc:5000/workspaces \
+  --set serviceMonitor.enabled=true
+```
+
+Key chart values:
+
+| Value | Default | Description |
+| --- | --- | --- |
+| `controller.image.repository` | `ghcr.io/kubebottle/crema-controller` | Controller image repository |
+| `controller.metrics.secure` | `true` | Serve controller `/metrics` over HTTPS with authn/authz (`:8443`) |
+| `agent.image.repository` | `ghcr.io/kubebottle/crema-agent` | Node agent image repository |
+| `agent.metrics.port` | `8083` | Node agent HTTP `/metrics` port |
+| `serviceMonitor.enabled` | `false` | Create Prometheus Operator `ServiceMonitor` resources |
+| `defaultRegistry.enabled` | `false` | Create a default cluster-scoped `SnapshotRegistry` |
+
+## Observability (Prometheus Metrics)
+
+Both `crema-controller-manager` (default `:8443` HTTPS) and `crema-agent` (default `:8083` HTTP, configurable via `--metrics-bind-address`) export Prometheus metrics registered on `controller-runtime`'s global registry.
+
+| Component | Metric | Type | Labels | Description |
+| --- | --- | --- | --- | --- |
+| Controller | `crema_workspace_phase_transitions_total` | Counter | `from_phase`, `to_phase` | Total `GPUWorkspace` lifecycle phase transitions |
+| Controller | `crema_workspace_snapshots_total` | Counter | `reason`, `result` | Snapshot outcomes (`succeeded`, `failed`, `cancelled`, `pod_lost`) |
+| Controller | `crema_workspace_rebases_total` | Counter | — | Total snapshots completed as a base rebase |
+| Controller | `crema_workspace_snapshot_seq` | Gauge | `namespace`, `workspace` | Latest committed snapshot sequence (removed on workspace deletion) |
+| Agent | `crema_agent_snapshot_duration_seconds` | Histogram | `phase`, `result` | Duration of `capture` and `publish` phases (`ok`, `error`) |
+| Agent | `crema_agent_snapshot_layer_bytes` | Histogram | — | Captured compressed delta layer size in bytes |
+| Agent | `crema_agent_snapshot_rebased_total` | Counter | — | Total captured snapshots rebased against the base snapshot |
+| Agent | `crema_agent_local_parent_hits_total` | Counter | `hit` | Publish operations by local `containerd` `ContentStore` parent hit (`true`, `false`) |
 
 ## Quickstart (Local `kind`, No Physical GPU Required)
 
