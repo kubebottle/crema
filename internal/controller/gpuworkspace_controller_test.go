@@ -45,7 +45,6 @@ func runReconcileLoop(ctx context.Context, r *GPUWorkspaceReconciler, key types.
 func markPodRunningWithStatuses(
 	ctx context.Context,
 	key types.NamespacedName,
-	nodeName string,
 	statuses []corev1.ContainerStatus,
 ) {
 	var pod corev1.Pod
@@ -54,7 +53,7 @@ func markPodRunningWithStatuses(
 	if pod.Spec.NodeName == "" {
 		binding := &corev1.Binding{
 			ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
-			Target:     corev1.ObjectReference{Kind: "Node", Name: nodeName},
+			Target:     corev1.ObjectReference{Kind: "Node", Name: "worker-1"},
 		}
 		Expect(k8sClient.SubResource("binding").Create(ctx, &pod, binding)).To(Succeed())
 		Expect(k8sClient.Get(ctx, key, &pod)).To(Succeed())
@@ -157,7 +156,7 @@ var _ = Describe("GPUWorkspace Controller", func() {
 		Expect(createdPod.Spec.RestartPolicy).To(Equal(corev1.RestartPolicyNever))
 
 		// Sidecar sorts BEFORE main container in status.containerStatuses.
-		markPodRunningWithStatuses(ctx, podKey, "worker-1", []corev1.ContainerStatus{
+		markPodRunningWithStatuses(ctx, podKey, []corev1.ContainerStatus{
 			{
 				Name:        "aa-sidecar",
 				ContainerID: "containerd://sidecar-cid",
@@ -270,7 +269,7 @@ var _ = Describe("GPUWorkspace Controller", func() {
 		}
 		runReconcileLoop(ctx, r, wsKey, 2)
 
-		markPodRunningWithStatuses(ctx, podKey, "worker-1", []corev1.ContainerStatus{
+		markPodRunningWithStatuses(ctx, podKey, []corev1.ContainerStatus{
 			{
 				Name:        "workspace",
 				ContainerID: "containerd://crash-cid",
@@ -299,7 +298,7 @@ var _ = Describe("GPUWorkspace Controller", func() {
 		Expect(ws.Status.Phase).To(Equal(cremav1alpha1.PhaseRunning))
 
 		// Now simulate container crash -> CrashRecovery snapshot is created automatically.
-		markPodRunningWithStatuses(ctx, podKey, "worker-1", []corev1.ContainerStatus{
+		markPodRunningWithStatuses(ctx, podKey, []corev1.ContainerStatus{
 			{
 				Name:        "workspace",
 				ContainerID: "containerd://crash-cid",
@@ -326,5 +325,107 @@ var _ = Describe("GPUWorkspace Controller", func() {
 		Expect(ws.Status.Phase).To(Equal(cremav1alpha1.PhaseFailed))
 		var keptPod corev1.Pod
 		Expect(k8sClient.Get(ctx, podKey, &keptPod)).To(Succeed())
+	})
+
+	It("releases Pod early on Captured and requests periodic rebase at rebaseInterval", func() {
+		wsName := "test-gws-twophase-rebase"
+		wsKey := types.NamespacedName{Name: wsName, Namespace: "default"}
+		podKey := types.NamespacedName{Name: WorkspacePodName(wsName), Namespace: "default"}
+
+		ws := &cremav1alpha1.GPUWorkspace{
+			ObjectMeta: metav1.ObjectMeta{Name: wsName, Namespace: "default"},
+			Spec: cremav1alpha1.GPUWorkspaceSpec{
+				State:          cremav1alpha1.StateRunning,
+				RebaseInterval: 2,
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{Name: "workspace", Image: "alpine:3.20", Command: []string{"sleep", "infinity"}},
+						},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
+		defer func() {
+			var latest cremav1alpha1.GPUWorkspace
+			if err := k8sClient.Get(ctx, wsKey, &latest); err == nil {
+				_ = k8sClient.Delete(ctx, &latest)
+			}
+		}()
+
+		r := &GPUWorkspaceReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
+		}
+		runReconcileLoop(ctx, r, wsKey, 2)
+		markPodRunningWithStatuses(ctx, podKey, []corev1.ContainerStatus{
+			{
+				Name:        "workspace",
+				ContainerID: "containerd://tp-1",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			},
+		})
+		runReconcileLoop(ctx, r, wsKey, 1)
+
+		// Stop -> rev-1 snapshot (Rebase=false, BaseChainID empty).
+		Expect(k8sClient.Get(ctx, wsKey, ws)).To(Succeed())
+		ws.Spec.State = cremav1alpha1.StateStopped
+		Expect(k8sClient.Update(ctx, ws)).To(Succeed())
+		runReconcileLoop(ctx, r, wsKey, 1)
+
+		snap1Key := types.NamespacedName{Name: WorkspaceSnapshotName(wsName, 1), Namespace: "default"}
+		var snap1 cremav1alpha1.WorkspaceSnapshot
+		Expect(k8sClient.Get(ctx, snap1Key, &snap1)).To(Succeed())
+		Expect(snap1.Spec.Rebase).To(BeFalse())
+
+		// Agent marks Captured -> controller must immediately delete Pod to release GPU.
+		snap1.Status.Phase = cremav1alpha1.SnapshotPhaseCaptured
+		snap1.Status.BaseChainID = "sha256:basechain"
+		Expect(k8sClient.Status().Update(ctx, &snap1)).To(Succeed())
+		runReconcileLoop(ctx, r, wsKey, 1)
+
+		var releasedPod corev1.Pod
+		Expect(k8sClient.Get(ctx, podKey, &releasedPod)).To(Succeed())
+		Expect(releasedPod.DeletionTimestamp).NotTo(BeNil())
+		Expect(k8sClient.Delete(ctx, &releasedPod, client.GracePeriodSeconds(0))).To(Succeed())
+
+		// Agent marks Succeeded -> controller records BaseChainID and transitions to Stopped.
+		Expect(k8sClient.Get(ctx, snap1Key, &snap1)).To(Succeed())
+		snap1.Status.Phase = cremav1alpha1.SnapshotPhaseSucceeded
+		snap1.Status.ImageRef = "registry.crema-system.svc:5000/workspaces/default/" + wsName + "@sha256:r1"
+		snap1.Status.ImageDigest = "sha256:r1"
+		Expect(k8sClient.Status().Update(ctx, &snap1)).To(Succeed())
+		runReconcileLoop(ctx, r, wsKey, 1)
+
+		Expect(k8sClient.Get(ctx, wsKey, ws)).To(Succeed())
+		Expect(ws.Status.Phase).To(Equal(cremav1alpha1.PhaseStopped))
+		Expect(ws.Status.BaseChainID).To(Equal("sha256:basechain"))
+
+		// Start again and stop for rev-2 -> must request Rebase=true with BaseChainID.
+		ws.Spec.State = cremav1alpha1.StateRunning
+		Expect(k8sClient.Update(ctx, ws)).To(Succeed())
+		runReconcileLoop(ctx, r, wsKey, 1)
+		markPodRunningWithStatuses(ctx, podKey, []corev1.ContainerStatus{
+			{
+				Name:        "workspace",
+				ContainerID: "containerd://tp-2",
+				State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			},
+		})
+		runReconcileLoop(ctx, r, wsKey, 1)
+
+		Expect(k8sClient.Get(ctx, wsKey, ws)).To(Succeed())
+		ws.Spec.State = cremav1alpha1.StateStopped
+		Expect(k8sClient.Update(ctx, ws)).To(Succeed())
+		runReconcileLoop(ctx, r, wsKey, 1)
+
+		snap2Key := types.NamespacedName{Name: WorkspaceSnapshotName(wsName, 2), Namespace: "default"}
+		var snap2 cremav1alpha1.WorkspaceSnapshot
+		Expect(k8sClient.Get(ctx, snap2Key, &snap2)).To(Succeed())
+		Expect(snap2.Spec.Rebase).To(BeTrue())
+		Expect(snap2.Spec.BaseChainID).To(Equal("sha256:basechain"))
+		Expect(snap2.Spec.BaseImageRef).To(Equal("alpine:3.20"))
 	})
 })

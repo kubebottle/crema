@@ -35,10 +35,11 @@ var _ = Describe("GPUWorkspace Lifecycle", Ordered, func() {
 		mainWS    = "e2e-workspace"
 		sidecarWS = "e2e-sidecar-ws"
 		crashWS   = "e2e-crash-ws"
+		rebaseWS  = "e2e-rebase-ws"
 	)
 
 	AfterAll(func() {
-		for _, name := range []string{mainWS, sidecarWS, crashWS} {
+		for _, name := range []string{mainWS, sidecarWS, crashWS, rebaseWS} {
 			cmd := exec.Command("kubectl", "delete", "gpuworkspace", name, "-n", wsNS, "--ignore-not-found=true")
 			_, _ = utils.Run(cmd)
 		}
@@ -236,5 +237,79 @@ spec:
 			"cat", "/root/important.txt"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(strings.TrimSpace(out)).To(Equal("SALVAGED"))
+	})
+
+	It("squashes layers back to base + 1 on periodic rebaseInterval", func() {
+		manifest := fmt.Sprintf(`
+apiVersion: crema.kubebottle.io/v1alpha1
+kind: GPUWorkspace
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  state: Running
+  rebaseInterval: 2
+  template:
+    spec:
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: workspace
+          image: %s
+          command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+`, rebaseWS, wsNS, baseImg)
+		cmd := exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(manifest)
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		podName := rebaseWS + "-ws"
+		waitPhase := func(expected string) {
+			Eventually(func(g Gomega) {
+				out, err := utils.Run(exec.Command("kubectl", "get", "gws", rebaseWS, "-n", wsNS,
+					"-o", "jsonpath={.status.phase}:{.status.snapshotSeq}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(out)).To(Equal(expected))
+			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+		}
+
+		// Rev 1
+		waitPhase("Running:")
+		_, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
+			"sh", "-c", "echo STEP1 > /root/step1.txt"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", rebaseWS, "-n", wsNS, "--type=merge",
+			"-p", `{"spec":{"state":"Stopped"}}`))
+		Expect(err).NotTo(HaveOccurred())
+		waitPhase("Stopped:1")
+
+		// Rev 2 (triggers rebase back to base + 1)
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", rebaseWS, "-n", wsNS, "--type=merge",
+			"-p", `{"spec":{"state":"Running"}}`))
+		Expect(err).NotTo(HaveOccurred())
+		waitPhase("Running:1")
+		_, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
+			"sh", "-c", "echo STEP2 > /root/step2.txt"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", rebaseWS, "-n", wsNS, "--type=merge",
+			"-p", `{"spec":{"state":"Stopped"}}`))
+		Expect(err).NotTo(HaveOccurred())
+		waitPhase("Stopped:2")
+
+		// Verify WorkspaceSnapshot rev-2 reports rebased=true.
+		rebased, err := utils.Run(exec.Command("kubectl", "get", "wsnap", rebaseWS+"-rev-2", "-n", wsNS,
+			"-o", "jsonpath={.status.rebased}"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(rebased)).To(Equal("true"))
+
+		// Start and verify BOTH step1.txt and step2.txt persisted.
+		_, err = utils.Run(exec.Command("kubectl", "patch", "gws", rebaseWS, "-n", wsNS, "--type=merge",
+			"-p", `{"spec":{"state":"Running"}}`))
+		Expect(err).NotTo(HaveOccurred())
+		waitPhase("Running:2")
+		out, err := utils.Run(exec.Command("kubectl", "exec", podName, "-n", wsNS, "--",
+			"sh", "-c", "cat /root/step1.txt && cat /root/step2.txt"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(ContainSubstring("STEP1"))
+		Expect(out).To(ContainSubstring("STEP2"))
 	})
 })

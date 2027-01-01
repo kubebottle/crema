@@ -51,10 +51,15 @@ func main() {
 		probeAddr        string
 		containerdSocket string
 		nodeName         string
+		stagingDir       string
+		minFreeBytes     uint64
 	)
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8082", "Health probe bind address")
 	flag.StringVar(&containerdSocket, "containerd-socket", "/run/containerd/containerd.sock", "Path to containerd socket")
 	flag.StringVar(&nodeName, "node-name", os.Getenv("NODE_NAME"), "Kubernetes node name")
+	flag.StringVar(&stagingDir, "staging-dir", "/var/lib/crema/staging", "Directory for staged delta layers")
+	flag.Uint64Var(&minFreeBytes, "min-free-bytes", agent.DefaultMinFreeBytes,
+		"Minimum free bytes required before capture")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -67,7 +72,7 @@ func main() {
 		}
 	}
 
-	committer, err := agent.NewContainerdCommitter(containerdSocket)
+	committer, err := agent.NewContainerdCommitter(containerdSocket, stagingDir, minFreeBytes)
 	if err != nil {
 		setupLog.Error(err, "failed to connect containerd")
 		os.Exit(1)

@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -149,10 +150,58 @@ func BuildDeltaLayer(r io.Reader, compression string) (*DeltaLayer, DiffStats, e
 	return BuildFilteredDeltaLayer(r, compression, TarFilterOptions{})
 }
 
+// StagedLayerMeta holds the sidecar metadata persisted next to a captured delta layer
+// so Phase 2 (PublishStaged) can push cleanly even after the agent restarts or the Pod is deleted.
+type StagedLayerMeta struct {
+	Digest                string `json:"digest"`
+	DiffID                string `json:"diffID"`
+	Size                  int64  `json:"size"`
+	MediaType             string `json:"mediaType"`
+	Compression           string `json:"compression"`
+	DiffSummary           string `json:"diffSummary"`
+	FilteredCount         int    `json:"filteredCount"`
+	EffectiveParentImage  string `json:"effectiveParentImage"`
+	ExpectedParentChainID string `json:"expectedParentChainID"`
+	ObservedBaseChainID   string `json:"observedBaseChainID"`
+	Rebased               bool   `json:"rebased"`
+}
+
+// LoadStagedDeltaLayer restores a DeltaLayer handle from a previously staged file.
+func LoadStagedDeltaLayer(layerPath string, meta StagedLayerMeta) (*DeltaLayer, error) {
+	digestHash, err := v1.NewHash(meta.Digest)
+	if err != nil {
+		return nil, fmt.Errorf("parse staged layer digest %q: %w", meta.Digest, err)
+	}
+	diffHash, err := v1.NewHash(meta.DiffID)
+	if err != nil {
+		return nil, fmt.Errorf("parse staged layer diffID %q: %w", meta.DiffID, err)
+	}
+	return &DeltaLayer{
+		path:        layerPath,
+		digest:      digestHash,
+		diffID:      diffHash,
+		size:        meta.Size,
+		mediaType:   types.MediaType(meta.MediaType),
+		compression: meta.Compression,
+		filtered:    meta.FilteredCount,
+	}, nil
+}
+
 // BuildFilteredDeltaLayer reads an uncompressed tar from r, strips runtime-injected
 // mounts and driver placeholder artifacts according to filter, extracts DiffStats,
 // and compresses the filtered tar into a temp file backed v1.Layer.
 func BuildFilteredDeltaLayer(r io.Reader, compression string, filter TarFilterOptions) (*DeltaLayer, DiffStats, error) {
+	return BuildFilteredDeltaLayerToDir(r, compression, filter, "", "")
+}
+
+// BuildFilteredDeltaLayerToDir behaves like BuildFilteredDeltaLayer while writing
+// the compressed layer to dir (and fixed fileName when non-empty) for durable staging.
+func BuildFilteredDeltaLayerToDir(
+	r io.Reader,
+	compression string,
+	filter TarFilterOptions,
+	dir, fileName string,
+) (*DeltaLayer, DiffStats, error) {
 	if compression == "" {
 		compression = CompressionZstd
 	}
@@ -160,7 +209,18 @@ func BuildFilteredDeltaLayer(r io.Reader, compression string, filter TarFilterOp
 		return nil, DiffStats{}, fmt.Errorf("unsupported compression %q", compression)
 	}
 
-	tmpFile, err := os.CreateTemp("", "crema-delta-*.layer")
+	var (
+		tmpFile *os.File
+		err     error
+	)
+	if dir != "" && fileName != "" {
+		if err = os.MkdirAll(dir, 0o755); err != nil {
+			return nil, DiffStats{}, fmt.Errorf("create staging dir %s: %w", dir, err)
+		}
+		tmpFile, err = os.Create(filepath.Join(dir, fileName))
+	} else {
+		tmpFile, err = os.CreateTemp(dir, "crema-delta-*.layer")
+	}
 	if err != nil {
 		return nil, DiffStats{}, fmt.Errorf("create temp layer file: %w", err)
 	}
@@ -356,11 +416,13 @@ func copyFilteredTar(r io.Reader, w io.Writer, filter TarFilterOptions) (int, er
 // PushOptions configures parent image resolution, verification, and target OCI push.
 type PushOptions struct {
 	ParentImageRef        string
+	LocalParentImage      v1.Image
 	TargetRepository      string
 	TargetTag             string
 	PlainHTTP             bool
 	InsecureSkipTLSVerify bool
 	DockerConfigJSON      []byte
+	BaseDockerConfigJSONs [][]byte
 	Platform              *v1.Platform
 	ExpectedParentChainID string
 	Annotations           map[string]string
@@ -407,7 +469,7 @@ func PushIncrementalImage(ctx context.Context, opts PushOptions, layer *DeltaLay
 		return PushResult{}, fmt.Errorf("parse parent ref %q: %w", opts.ParentImageRef, err)
 	}
 
-	keychain, err := buildKeychain(opts.DockerConfigJSON)
+	keychain, err := buildMergedKeychain(opts.DockerConfigJSON, opts.BaseDockerConfigJSONs)
 	if err != nil {
 		return PushResult{}, fmt.Errorf("parse registry credentials: %w", err)
 	}
@@ -427,9 +489,12 @@ func PushIncrementalImage(ctx context.Context, opts PushOptions, layer *DeltaLay
 		}
 	}
 
-	parentImg, err := remote.Image(parentRef, remoteOpts...)
-	if err != nil {
-		return PushResult{}, fmt.Errorf("fetch parent image %q: %w", parentRef.Name(), err)
+	parentImg := opts.LocalParentImage
+	if parentImg == nil {
+		parentImg, err = remote.Image(parentRef, remoteOpts...)
+		if err != nil {
+			return PushResult{}, fmt.Errorf("fetch parent image %q: %w", parentRef.Name(), err)
+		}
 	}
 
 	parentDigest, err := parentImg.Digest()
@@ -588,31 +653,45 @@ func (k *staticKeychain) Resolve(res authn.Resource) (authn.Authenticator, error
 	return authn.Anonymous, nil
 }
 
-func buildKeychain(raw []byte) (authn.Keychain, error) {
-	if len(raw) == 0 {
-		return authn.DefaultKeychain, nil
-	}
-	var cfg dockerConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, err
-	}
-	auths := make(map[string]authn.AuthConfig, len(cfg.Auths))
-	for k, v := range cfg.Auths {
-		ac := authn.AuthConfig{
-			Username: v.Username,
-			Password: v.Password,
+func buildMergedKeychain(targetRaw []byte, baseRaws [][]byte) (authn.Keychain, error) {
+	auths := make(map[string]authn.AuthConfig)
+	addRaw := func(raw []byte) error {
+		if len(raw) == 0 {
+			return nil
 		}
-		if v.Auth != "" && ac.Username == "" && ac.Password == "" {
-			decoded, err := base64.StdEncoding.DecodeString(v.Auth)
-			if err == nil {
-				parts := strings.SplitN(string(decoded), ":", 2)
-				if len(parts) == 2 {
-					ac.Username = parts[0]
-					ac.Password = parts[1]
+		var cfg dockerConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return err
+		}
+		for k, v := range cfg.Auths {
+			ac := authn.AuthConfig{
+				Username: v.Username,
+				Password: v.Password,
+			}
+			if v.Auth != "" && ac.Username == "" && ac.Password == "" {
+				decoded, err := base64.StdEncoding.DecodeString(v.Auth)
+				if err == nil {
+					parts := strings.SplitN(string(decoded), ":", 2)
+					if len(parts) == 2 {
+						ac.Username = parts[0]
+						ac.Password = parts[1]
+					}
 				}
 			}
+			auths[k] = ac
 		}
-		auths[k] = ac
+		return nil
+	}
+	for _, b := range baseRaws {
+		if err := addRaw(b); err != nil {
+			return nil, err
+		}
+	}
+	if err := addRaw(targetRaw); err != nil {
+		return nil, err
+	}
+	if len(auths) == 0 {
+		return authn.DefaultKeychain, nil
 	}
 	return &staticKeychain{auths: auths}, nil
 }

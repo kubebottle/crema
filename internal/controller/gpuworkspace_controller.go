@@ -308,6 +308,9 @@ func (r *GPUWorkspaceReconciler) startSnapshot(
 	var existing cremav1alpha1.WorkspaceSnapshot
 	err := r.Get(ctx, types.NamespacedName{Namespace: ws.Namespace, Name: snapName}, &existing)
 	if apierrors.IsNotFound(err) {
+		shouldRebase := ws.Spec.RebaseInterval > 0 &&
+			ws.Status.BaseChainID != "" &&
+			nextSeq%int64(ws.Spec.RebaseInterval) == 0
 		snap := &cremav1alpha1.WorkspaceSnapshot{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      snapName,
@@ -326,6 +329,9 @@ func (r *GPUWorkspaceReconciler) startSnapshot(
 				ContainerID:        containerID,
 				NodeName:           pod.Spec.NodeName,
 				ParentImageRef:     sourceImage,
+				BaseImageRef:       ws.Status.BaseImage,
+				BaseChainID:        ws.Status.BaseChainID,
+				Rebase:             shouldRebase,
 				TargetSeq:          nextSeq,
 				RegistryRef:        ws.Spec.RegistryRef,
 				Compression:        agent.CompressionZstd,
@@ -369,6 +375,21 @@ func (r *GPUWorkspaceReconciler) reconcileActiveSnapshot(
 	}
 
 	switch snap.Status.Phase {
+	case cremav1alpha1.SnapshotPhaseCaptured:
+		// Two-phase commit: once the delta is durably staged on disk, delete the Pod
+		// immediately to release GPUs while Phase 2 finishes publishing to the registry.
+		if ws.Status.BaseChainID == "" && snap.Status.BaseChainID != "" {
+			ws.Status.BaseChainID = snap.Status.BaseChainID
+		}
+		if pod != nil && pod.UID == snap.Spec.PodUID {
+			if err := r.deletePodWithUID(ctx, pod); err != nil {
+				return ctrl.Result{}, err
+			}
+			r.recordEvent(ws, corev1.EventTypeNormal, "PodReleasedAfterCapture",
+				fmt.Sprintf("released Pod %s after local delta capture; publishing %s", pod.Name, snap.Name))
+			return ctrl.Result{}, r.Status().Update(ctx, ws)
+		}
+		return ctrl.Result{}, nil
 	case cremav1alpha1.SnapshotPhaseSucceeded:
 		return r.finalizeSucceededSnapshot(ctx, ws, &snap, pod)
 	case cremav1alpha1.SnapshotPhaseFailed:
@@ -416,6 +437,9 @@ func (r *GPUWorkspaceReconciler) finalizeSucceededSnapshot(
 	if snap.Spec.TargetSeq > ws.Status.SnapshotSeq {
 		ws.Status.SnapshotSeq = snap.Spec.TargetSeq
 		ws.Status.CurrentImage = snap.Status.ImageRef
+		if ws.Status.BaseChainID == "" && snap.Status.BaseChainID != "" {
+			ws.Status.BaseChainID = snap.Status.BaseChainID
+		}
 		setCondition(ws, condTypeSnapshotReady, metav1.ConditionTrue, "Committed",
 			fmt.Sprintf("committed %s (%s)", snap.Status.ImageDigest, snap.Status.DiffSummary))
 		setCondition(ws, condTypeDegraded, metav1.ConditionFalse, "Healthy", "snapshot committed")

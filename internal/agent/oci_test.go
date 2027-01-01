@@ -23,8 +23,12 @@ import (
 	"io"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -309,5 +313,135 @@ func TestPushIncrementalImageResolvesRequestedPlatform(t *testing.T) {
 	}
 	if cfg.Architecture != "arm64" {
 		t.Fatalf("expected arm64 image, got %s", cfg.Architecture)
+	}
+}
+
+func TestBuildMergedKeychain(t *testing.T) {
+	base := []byte(`{"auths":{"nvcr.io":{"username":"$oauthtoken","password":"nv-secret"}}}`)
+	target := []byte(`{"auths":{"registry.internal":{"username":"crema","password":"reg-secret"}}}`)
+	kc, err := buildMergedKeychain(target, [][]byte{base})
+	if err != nil {
+		t.Fatalf("buildMergedKeychain error: %v", err)
+	}
+
+	nvReg, _ := name.NewRegistry("nvcr.io")
+	nvAuth, err := kc.Resolve(nvReg)
+	if err != nil {
+		t.Fatalf("resolve nvcr.io: %v", err)
+	}
+	nvCfg, err := nvAuth.Authorization()
+	if err != nil || nvCfg.Password != "nv-secret" {
+		t.Fatalf("unexpected nvcr auth: %+v (err=%v)", nvCfg, err)
+	}
+
+	tgtReg, _ := name.NewRegistry("registry.internal")
+	tgtAuth, err := kc.Resolve(tgtReg)
+	if err != nil {
+		t.Fatalf("resolve registry.internal: %v", err)
+	}
+	tgtCfg, err := tgtAuth.Authorization()
+	if err != nil || tgtCfg.Password != "reg-secret" {
+		t.Fatalf("unexpected target auth: %+v (err=%v)", tgtCfg, err)
+	}
+
+	anonReg, _ := name.NewRegistry("docker.io")
+	anonAuth, err := kc.Resolve(anonReg)
+	if err != nil || anonAuth != authn.Anonymous {
+		t.Fatalf("expected anonymous for unknown registry, got %v (err=%v)", anonAuth, err)
+	}
+}
+
+func TestCheckDiskSpace(t *testing.T) {
+	dir := t.TempDir()
+	if err := CheckDiskSpace(dir, 1); err != nil {
+		t.Fatalf("expected 1 byte free to pass, got %v", err)
+	}
+	if err := CheckDiskSpace(dir, ^uint64(0)); err == nil {
+		t.Fatalf("expected impossible free byte requirement to fail")
+	}
+}
+
+func TestTwoPhaseStagedPublish(t *testing.T) {
+	srv := httptest.NewServer(registry.New())
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	regHost := u.Host
+
+	baseLayer, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(buildTestTar(t, []struct {
+			name     string
+			body     string
+			typeflag byte
+		}{{name: "etc/base.txt", body: "base\n"}}))), nil
+	})
+	if err != nil {
+		t.Fatalf("base layer: %v", err)
+	}
+	baseImg, err := mutate.AppendLayers(empty.Image, baseLayer)
+	if err != nil {
+		t.Fatalf("base img: %v", err)
+	}
+	baseRefStr := regHost + "/base/app:1"
+	baseRef, _ := name.ParseReference(baseRefStr, name.Insecure)
+	if err := remote.Write(baseRef, baseImg); err != nil {
+		t.Fatalf("write base: %v", err)
+	}
+
+	stagingDir := t.TempDir()
+	deltaTar := buildTestTar(t, []struct {
+		name     string
+		body     string
+		typeflag byte
+	}{{name: "root/staged.txt", body: "ok\n"}})
+	layer, stats, err := BuildFilteredDeltaLayerToDir(
+		bytes.NewReader(deltaTar), CompressionZstd, TarFilterOptions{}, stagingDir, "snap-1.layer")
+	if err != nil {
+		t.Fatalf("BuildFilteredDeltaLayerToDir: %v", err)
+	}
+	dHash, _ := layer.Digest()
+	diffHash, _ := layer.DiffID()
+	mt, _ := layer.MediaType()
+	sz, _ := layer.Size()
+	meta := StagedLayerMeta{
+		Digest:               dHash.String(),
+		DiffID:               diffHash.String(),
+		Size:                 sz,
+		MediaType:            string(mt),
+		Compression:          CompressionZstd,
+		DiffSummary:          stats.String(),
+		EffectiveParentImage: baseRefStr,
+	}
+	layerPath := filepath.Join(stagingDir, "snap-1.layer")
+	if err := writeStagedMeta(layerPath+".json", meta); err != nil {
+		t.Fatalf("writeStagedMeta: %v", err)
+	}
+
+	// Simulate Phase 2 reloading strictly from staging disk artifacts.
+	reloadedMeta, err := readStagedMeta(layerPath + ".json")
+	if err != nil {
+		t.Fatalf("readStagedMeta: %v", err)
+	}
+	reloaded, err := LoadStagedDeltaLayer(layerPath, reloadedMeta)
+	if err != nil {
+		t.Fatalf("LoadStagedDeltaLayer: %v", err)
+	}
+	defer func() { _ = reloaded.Cleanup() }()
+	res, err := PushIncrementalImage(context.Background(), PushOptions{
+		ParentImageRef:   reloadedMeta.EffectiveParentImage,
+		TargetRepository: regHost + "/workspaces/default/staged",
+		TargetTag:        "rev-1",
+		PlainHTTP:        true,
+	}, reloaded)
+	if err != nil {
+		t.Fatalf("PushIncrementalImage from staged: %v", err)
+	}
+	if _, err := os.Stat(layerPath); err != nil {
+		t.Fatalf("expected staged file present before explicit cleanup: %v", err)
+	}
+	if res.ImageDigest == "" {
+		t.Fatalf("expected non-empty digest")
 	}
 }

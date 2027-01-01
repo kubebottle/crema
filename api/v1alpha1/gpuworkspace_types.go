@@ -87,6 +87,13 @@ type GPUWorkspaceSpec struct {
 	// Defaults to "default" when omitted.
 	// +optional
 	RegistryRef *corev1.LocalObjectReference `json:"registryRef,omitempty"`
+
+	// RebaseInterval optionally triggers a cumulative diff against the original base
+	// snapshot every N revisions (when the base snapshot exists locally), keeping the
+	// OCI layer chain bounded at base + 1. Set to 0 to disable periodic rebasing.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RebaseInterval int32 `json:"rebaseInterval,omitempty"`
 }
 
 // GPUWorkspaceStatus defines the observed state of GPUWorkspace.
@@ -107,6 +114,10 @@ type GPUWorkspaceStatus struct {
 
 	// BaseImageDigest is the resolved immutable reference for the initial base image.
 	BaseImageDigest string `json:"baseImageDigest,omitempty"`
+
+	// BaseChainID stores the containerd snapshot ChainID of the initial base image,
+	// enabling periodic rebases back to base + 1 when present on the hosting node.
+	BaseChainID string `json:"baseChainID,omitempty"`
 
 	// CurrentImage is the active immutable OCI image reference (base image or latest snapshot).
 	CurrentImage string `json:"currentImage,omitempty"`

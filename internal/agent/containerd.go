@@ -18,8 +18,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,6 +34,7 @@ import (
 	"github.com/containerd/containerd/v2/core/diff"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -40,6 +45,8 @@ const (
 	labelPodNamespace  = "io.kubernetes.pod.namespace"
 	labelContainerName = "io.kubernetes.container.name"
 	defaultGracePeriod = 10 * time.Second
+	// DefaultMinFreeBytes guards against filling the node root/staging disk during delta capture.
+	DefaultMinFreeBytes uint64 = 256 * 1024 * 1024
 )
 
 type refCountedMutex struct {
@@ -47,24 +54,37 @@ type refCountedMutex struct {
 	refs int
 }
 
-// ContainerdCommitter interacts with containerd over its UNIX socket to stop
-// containers cleanly (or inspect already-stopped containers), extract filtered
-// rootfs deltas via DiffService.Compare, and push incremental OCI images.
+// ContainerdCommitter interacts with containerd over its UNIX socket to run
+// two-phase stop-then-commit snapshots:
+//   - Phase 1 (CaptureContainer): stop container, diff (with optional base rebase),
+//     filter runtime/mount/NVIDIA artifacts, and persist compressed delta to StagingDir.
+//   - Phase 2 (PublishStaged): prefer local containerd ContentStore parent image,
+//     fall back to remote registry with merged credentials, push idempotently, and clean staging.
 type ContainerdCommitter struct {
-	client *containerd.Client
+	client       *containerd.Client
+	StagingDir   string
+	MinFreeBytes uint64
 
 	mu             sync.Mutex
 	containerLocks map[string]*refCountedMutex
 }
 
 // NewContainerdCommitter connects to the given containerd socket path.
-func NewContainerdCommitter(socketPath string) (*ContainerdCommitter, error) {
+func NewContainerdCommitter(socketPath, stagingDir string, minFreeBytes uint64) (*ContainerdCommitter, error) {
 	cli, err := containerd.New(socketPath)
 	if err != nil {
 		return nil, fmt.Errorf("connect containerd %s: %w", socketPath, err)
 	}
+	if stagingDir == "" {
+		stagingDir = os.TempDir()
+	}
+	if minFreeBytes == 0 {
+		minFreeBytes = DefaultMinFreeBytes
+	}
 	return &ContainerdCommitter{
 		client:         cli,
+		StagingDir:     stagingDir,
+		MinFreeBytes:   minFreeBytes,
 		containerLocks: make(map[string]*refCountedMutex),
 	}, nil
 }
@@ -99,48 +119,90 @@ func (c *ContainerdCommitter) lockContainer(containerID string) func() {
 	}
 }
 
-// CommitParams describes a container stop-then-commit request.
+// CheckDiskSpace verifies that dir (or its closest existing parent) has at least minFreeBytes available.
+func CheckDiskSpace(dir string, minFreeBytes uint64) error {
+	target := dir
+	for target != "" && target != "/" {
+		if _, err := os.Stat(target); err == nil {
+			break
+		}
+		target = filepath.Dir(target)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(target, &st); err != nil {
+		return fmt.Errorf("statfs %s: %w", target, err)
+	}
+	free := st.Bavail * uint64(st.Bsize)
+	if free < minFreeBytes {
+		return fmt.Errorf("insufficient disk space in %s: %d bytes free, require at least %d", target, free, minFreeBytes)
+	}
+	return nil
+}
+
+// CommitParams describes a container stop-then-commit snapshot request.
 type CommitParams struct {
-	SnapshotUID      string
-	WorkspaceUID     string
-	Revision         int64
-	Namespace        string
-	PodName          string
-	PodUID           string
-	ContainerName    string
-	ContainerID      string
-	ParentImageRef   string
-	TargetRepository string
-	TargetTag        string
-	Compression      string
-	PlainHTTP        bool
-	InsecureSkipTLS  bool
-	DockerConfigJSON []byte
-	GracePeriod      time.Duration
+	SnapshotUID           string
+	WorkspaceUID          string
+	Revision              int64
+	Namespace             string
+	PodName               string
+	PodUID                string
+	ContainerName         string
+	ContainerID           string
+	ParentImageRef        string
+	BaseImageRef          string
+	BaseChainID           string
+	Rebase                bool
+	TargetRepository      string
+	TargetTag             string
+	Compression           string
+	PlainHTTP             bool
+	InsecureSkipTLS       bool
+	DockerConfigJSON      []byte
+	BaseDockerConfigJSONs [][]byte
+	GracePeriod           time.Duration
 }
 
-// CommitOutcome describes the result of committing and pushing a container delta.
+// CaptureOutcome describes the result of Phase 1 (durable local delta capture).
+type CaptureOutcome struct {
+	StagingPath         string
+	LayerDigest         string
+	LayerSizeBytes      int64
+	DiffSummary         string
+	FilteredCount       int
+	ObservedBaseChainID string
+	Rebased             bool
+}
+
+// CommitOutcome describes the final result of Phase 2 (OCI image publication).
 type CommitOutcome struct {
-	ImageRef       string
-	ImageDigest    string
-	LayerDigest    string
-	LayerSizeBytes int64
-	DiffSummary    string
-	FilteredCount  int
-	Reused         bool
+	ImageRef            string
+	ImageDigest         string
+	LayerDigest         string
+	LayerSizeBytes      int64
+	DiffSummary         string
+	FilteredCount       int
+	ObservedBaseChainID string
+	Rebased             bool
+	Reused              bool
 }
 
-// CommitContainer implements stop-then-commit: if the container task is still
-// running (or paused), it sends SIGTERM (with SIGKILL fallback after GracePeriod)
-// and waits for complete exit. Already-stopped/crashed containers are committed
-// directly without signaling. Once quiescent, it computes the diff against the
-// parent snapshot, strips runtime/mount artifacts, asserts parent ChainID, and
-// pushes the incremental OCI image.
-func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParams) (CommitOutcome, error) {
+// CaptureContainer stops the container (if running), checks staging disk space,
+// captures a filtered delta layer (optionally rebasing against BaseChainID when
+// present locally), writes the compressed layer + metadata sidecar to StagingDir,
+// and deletes containerd's temporary uncompressed diff blob before returning.
+func (c *ContainerdCommitter) CaptureContainer(ctx context.Context, p CommitParams) (CaptureOutcome, error) {
 	started := time.Now()
 	containerID := strings.TrimPrefix(p.ContainerID, "containerd://")
 	if containerID == "" {
-		return CommitOutcome{}, fmt.Errorf("container_id is required")
+		return CaptureOutcome{}, fmt.Errorf("container_id is required")
+	}
+
+	if err := os.MkdirAll(c.StagingDir, 0o755); err != nil {
+		return CaptureOutcome{}, fmt.Errorf("ensure staging dir %s: %w", c.StagingDir, err)
+	}
+	if err := CheckDiskSpace(c.StagingDir, c.MinFreeBytes); err != nil {
+		return CaptureOutcome{}, err
 	}
 
 	unlock := c.lockContainer(containerID)
@@ -150,14 +212,14 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 
 	ctr, err := c.client.LoadContainer(ctx, containerID)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("load container %s: %w", containerID, err)
+		return CaptureOutcome{}, fmt.Errorf("load container %s: %w", containerID, err)
 	}
 	info, err := ctr.Info(ctx)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("container info %s: %w", containerID, err)
+		return CaptureOutcome{}, fmt.Errorf("container info %s: %w", containerID, err)
 	}
 	if err := validateContainerIdentity(info.Labels, p); err != nil {
-		return CommitOutcome{}, err
+		return CaptureOutcome{}, err
 	}
 
 	mountDests := extractMountDestinations(ctx, ctr)
@@ -166,24 +228,39 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		grace = defaultGracePeriod
 	}
 	if err := stopContainerTask(ctx, ctr, containerID, grace); err != nil {
-		return CommitOutcome{}, err
+		return CaptureOutcome{}, err
 	}
 
 	sn := c.client.SnapshotService(info.Snapshotter)
 	stat, err := sn.Stat(ctx, info.SnapshotKey)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("stat snapshot %s: %w", info.SnapshotKey, err)
+		return CaptureOutcome{}, fmt.Errorf("stat snapshot %s: %w", info.SnapshotKey, err)
 	}
 
-	parentImageRef := p.ParentImageRef
-	if parentImageRef == "" {
-		parentImageRef = info.Image
+	lowerSnapshot := stat.Parent
+	effectiveParentImage := p.ParentImageRef
+	if effectiveParentImage == "" {
+		effectiveParentImage = info.Image
+	}
+	observedBaseChainID := p.BaseChainID
+	if observedBaseChainID == "" {
+		observedBaseChainID = stat.Parent
+	}
+	rebased := false
+	if p.Rebase && p.BaseChainID != "" && p.BaseImageRef != "" {
+		if _, statErr := sn.Stat(ctx, p.BaseChainID); statErr == nil {
+			lowerSnapshot = p.BaseChainID
+			effectiveParentImage = p.BaseImageRef
+			rebased = true
+		} else {
+			log.Printf("base snapshot %s not found locally, falling back to incremental diff for %s", p.BaseChainID, p.SnapshotUID)
+		}
 	}
 
 	viewKey := fmt.Sprintf("crema-view-%s-%d", p.SnapshotUID, time.Now().UnixNano())
-	lowerMounts, err := sn.View(ctx, viewKey, stat.Parent)
+	lowerMounts, err := sn.View(ctx, viewKey, lowerSnapshot)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("create parent snapshot view: %w", err)
+		return CaptureOutcome{}, fmt.Errorf("create lower snapshot view: %w", err)
 	}
 	defer func() {
 		rmCtx, cancel := context.WithTimeout(namespaces.WithNamespace(context.Background(), k8sNamespace), 10*time.Second)
@@ -193,7 +270,7 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 
 	upperMounts, err := sn.Mounts(ctx, info.SnapshotKey)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("get active snapshot mounts: %w", err)
+		return CaptureOutcome{}, fmt.Errorf("get active snapshot mounts: %w", err)
 	}
 
 	diffDesc, err := c.client.DiffService().Compare(
@@ -203,7 +280,7 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		diff.WithMediaType(ocispec.MediaTypeImageLayer),
 	)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("containerd diff.Compare: %w", err)
+		return CaptureOutcome{}, fmt.Errorf("containerd diff.Compare: %w", err)
 	}
 	defer func() {
 		delCtx, cancel := context.WithTimeout(namespaces.WithNamespace(context.Background(), k8sNamespace), 10*time.Second)
@@ -213,18 +290,79 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 
 	ra, err := c.client.ContentStore().ReaderAt(ctx, diffDesc)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("open diff content reader: %w", err)
+		return CaptureOutcome{}, fmt.Errorf("open diff content reader: %w", err)
 	}
 	defer func() { _ = ra.Close() }()
 
-	layer, stats, err := BuildFilteredDeltaLayer(content.NewReader(ra), p.Compression, TarFilterOptions{
+	fileName := fmt.Sprintf("%s.layer", p.SnapshotUID)
+	layer, stats, err := BuildFilteredDeltaLayerToDir(content.NewReader(ra), p.Compression, TarFilterOptions{
 		MountDestinations:     mountDests,
 		StripRuntimeArtifacts: true,
-	})
+	}, c.StagingDir, fileName)
 	if err != nil {
-		return CommitOutcome{}, fmt.Errorf("build delta layer: %w", err)
+		return CaptureOutcome{}, fmt.Errorf("build staged delta layer: %w", err)
 	}
-	defer func() { _ = layer.Cleanup() }()
+
+	dHash, _ := layer.Digest()
+	diffHash, _ := layer.DiffID()
+	mt, _ := layer.MediaType()
+	size, _ := layer.Size()
+	meta := StagedLayerMeta{
+		Digest:                dHash.String(),
+		DiffID:                diffHash.String(),
+		Size:                  size,
+		MediaType:             string(mt),
+		Compression:           layer.compression,
+		DiffSummary:           stats.String(),
+		FilteredCount:         layer.FilteredCount(),
+		EffectiveParentImage:  effectiveParentImage,
+		ExpectedParentChainID: lowerSnapshot,
+		ObservedBaseChainID:   observedBaseChainID,
+		Rebased:               rebased,
+	}
+	if err := writeStagedMeta(layer.path+".json", meta); err != nil {
+		_ = layer.Cleanup()
+		return CaptureOutcome{}, err
+	}
+
+	log.Printf("captured container=%s pod=%s/%s size=%dB filtered=%d rebased=%v diff=%q elapsed=%s",
+		containerID[:min(12, len(containerID))], p.Namespace, p.PodName,
+		size, layer.FilteredCount(), rebased, stats.String(), time.Since(started).Round(time.Millisecond))
+
+	return CaptureOutcome{
+		StagingPath:         layer.path,
+		LayerDigest:         dHash.String(),
+		LayerSizeBytes:      size,
+		DiffSummary:         stats.String(),
+		FilteredCount:       layer.FilteredCount(),
+		ObservedBaseChainID: observedBaseChainID,
+		Rebased:             rebased,
+	}, nil
+}
+
+// PublishStaged executes Phase 2: loads the staged compressed delta, resolves the
+// parent image from containerd's local ContentStore first (falling back to remote
+// registry with merged credentials), pushes idempotently, and cleans up staging files.
+func (c *ContainerdCommitter) PublishStaged(ctx context.Context, p CommitParams, stagingPath string) (CommitOutcome, error) {
+	started := time.Now()
+	meta, err := readStagedMeta(stagingPath + ".json")
+	if err != nil {
+		return CommitOutcome{}, err
+	}
+	layer, err := LoadStagedDeltaLayer(stagingPath, meta)
+	if err != nil {
+		return CommitOutcome{}, err
+	}
+
+	ctx = namespaces.WithNamespace(ctx, k8sNamespace)
+	platform := v1.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH}
+
+	var localParent v1.Image
+	if lp, lpErr := LoadLocalParentImage(ctx, c.client, meta.EffectiveParentImage, platform); lpErr == nil {
+		localParent = lp
+	} else {
+		log.Printf("local ContentStore miss for %q (%v); falling back to remote registry", meta.EffectiveParentImage, lpErr)
+	}
 
 	annotations := map[string]string{
 		AnnotationSnapshotUID:  p.SnapshotUID,
@@ -232,13 +370,16 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		AnnotationRevision:     fmt.Sprintf("%d", p.Revision),
 	}
 	pushRes, err := PushIncrementalImage(ctx, PushOptions{
-		ParentImageRef:        parentImageRef,
+		ParentImageRef:        meta.EffectiveParentImage,
+		LocalParentImage:      localParent,
 		TargetRepository:      p.TargetRepository,
 		TargetTag:             p.TargetTag,
 		PlainHTTP:             p.PlainHTTP,
 		InsecureSkipTLSVerify: p.InsecureSkipTLS,
 		DockerConfigJSON:      p.DockerConfigJSON,
-		ExpectedParentChainID: stat.Parent,
+		BaseDockerConfigJSONs: p.BaseDockerConfigJSONs,
+		Platform:              &platform,
+		ExpectedParentChainID: meta.ExpectedParentChainID,
 		Annotations:           annotations,
 		HistoryComment:        fmt.Sprintf("crema snapshot rev-%d (%s/%s)", p.Revision, p.Namespace, p.PodName),
 	}, layer)
@@ -246,19 +387,58 @@ func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParam
 		return CommitOutcome{}, fmt.Errorf("push incremental image: %w", err)
 	}
 
-	log.Printf("committed container=%s pod=%s/%s digest=%s size=%dB filtered=%d reused=%v diff=%q elapsed=%s",
-		containerID[:min(12, len(containerID))], p.Namespace, p.PodName, pushRes.ImageDigest,
-		pushRes.LayerSizeBytes, layer.FilteredCount(), pushRes.Reused, stats.String(), time.Since(started).Round(time.Millisecond))
+	// Only remove staging artifacts after successful publication.
+	_ = os.Remove(stagingPath)
+	_ = os.Remove(stagingPath + ".json")
+
+	log.Printf("published snapshot=%s pod=%s/%s digest=%s size=%dB localParent=%v rebased=%v reused=%v elapsed=%s",
+		p.SnapshotUID, p.Namespace, p.PodName, pushRes.ImageDigest, pushRes.LayerSizeBytes,
+		localParent != nil, meta.Rebased, pushRes.Reused, time.Since(started).Round(time.Millisecond))
 
 	return CommitOutcome{
-		ImageRef:       pushRes.ImageRef,
-		ImageDigest:    pushRes.ImageDigest,
-		LayerDigest:    pushRes.LayerDigest,
-		LayerSizeBytes: pushRes.LayerSizeBytes,
-		DiffSummary:    stats.String(),
-		FilteredCount:  layer.FilteredCount(),
-		Reused:         pushRes.Reused,
+		ImageRef:            pushRes.ImageRef,
+		ImageDigest:         pushRes.ImageDigest,
+		LayerDigest:         pushRes.LayerDigest,
+		LayerSizeBytes:      pushRes.LayerSizeBytes,
+		DiffSummary:         meta.DiffSummary,
+		FilteredCount:       meta.FilteredCount,
+		ObservedBaseChainID: meta.ObservedBaseChainID,
+		Rebased:             meta.Rebased,
+		Reused:              pushRes.Reused,
 	}, nil
+}
+
+// CommitContainer runs CaptureContainer followed immediately by PublishStaged.
+func (c *ContainerdCommitter) CommitContainer(ctx context.Context, p CommitParams) (CommitOutcome, error) {
+	capOut, err := c.CaptureContainer(ctx, p)
+	if err != nil {
+		return CommitOutcome{}, err
+	}
+	return c.PublishStaged(ctx, p, capOut.StagingPath)
+}
+
+func writeStagedMeta(metaPath string, meta StagedLayerMeta) error {
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Errorf("marshal staged metadata: %w", err)
+	}
+	tmp := metaPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return fmt.Errorf("write staged metadata: %w", err)
+	}
+	return os.Rename(tmp, metaPath)
+}
+
+func readStagedMeta(metaPath string) (StagedLayerMeta, error) {
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return StagedLayerMeta{}, fmt.Errorf("read staged metadata %s: %w", metaPath, err)
+	}
+	var meta StagedLayerMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return StagedLayerMeta{}, fmt.Errorf("unmarshal staged metadata %s: %w", metaPath, err)
+	}
+	return meta, nil
 }
 
 func stopContainerTask(ctx context.Context, ctr containerd.Container, containerID string, grace time.Duration) error {

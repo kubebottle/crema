@@ -61,6 +61,14 @@ spec:
               The node-level crema-agent independently verifies ownership and derives the target repository
               from the SnapshotRegistry and GPUWorkspace rather than trusting request-supplied targets.
             properties:
+              baseChainID:
+                description: BaseChainID is the containerd snapshot ChainID of the
+                  original base image.
+                type: string
+              baseImageRef:
+                description: BaseImageRef is the original base image reference used
+                  when Rebase is true.
+                type: string
               compression:
                 default: zstd
                 description: Compression selects the delta layer compression codec
@@ -96,6 +104,10 @@ spec:
                 description: Reason records why this snapshot was triggered ("Stop"
                   or "CrashRecovery").
                 type: string
+              rebase:
+                description: Rebase requests a cumulative diff against BaseChainID
+                  when available locally.
+                type: boolean
               registryRef:
                 description: RegistryRef references the cluster-scoped SnapshotRegistry
                   to push into.
@@ -143,6 +155,10 @@ spec:
                   this snapshot.
                 format: int32
                 type: integer
+              baseChainID:
+                description: BaseChainID reports the observed initial base image snapshot
+                  ChainID.
+                type: string
               completedAt:
                 description: CompletedAt records when the snapshot reached Succeeded
                   or terminal Failed.
@@ -174,9 +190,18 @@ spec:
                 description: Phase is the current phase of the snapshot job.
                 enum:
                 - Pending
-                - Running
+                - Capturing
+                - Captured
                 - Succeeded
                 - Failed
+                type: string
+              rebased:
+                description: Rebased reports whether this snapshot was computed against
+                  the base snapshot instead of its parent layer.
+                type: boolean
+              stagingPath:
+                description: StagingPath holds the node-local staged delta layer path
+                  written during Phase 1 (Capture).
                 type: string
               startedAt:
                 description: StartedAt records when the agent started the most recent

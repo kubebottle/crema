@@ -57,6 +57,14 @@ spec:
           spec:
             description: GPUWorkspaceSpec defines the desired state of GPUWorkspace.
             properties:
+              rebaseInterval:
+                description: |-
+                  RebaseInterval optionally triggers a cumulative diff against the original base
+                  snapshot every N revisions (when the base snapshot exists locally), keeping the
+                  OCI layer chain bounded at base + 1. Set to 0 to disable periodic rebasing.
+                format: int32
+                minimum: 0
+                type: integer
               registryRef:
                 description: |-
                   RegistryRef references a cluster-scoped SnapshotRegistry by name.
@@ -8387,6 +8395,11 @@ spec:
               appliedTemplateHash:
                 description: AppliedTemplateHash is the hash of spec.template currently
                   running or last applied.
+                type: string
+              baseChainID:
+                description: |-
+                  BaseChainID stores the containerd snapshot ChainID of the initial base image,
+                  enabling periodic rebases back to base + 1 when present on the hosting node.
                 type: string
               baseImage:
                 description: BaseImage is the initial base image recorded from spec.template.spec.containers[0].image.

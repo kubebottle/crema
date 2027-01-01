@@ -26,6 +26,7 @@ spec:
             - --health-probe-bind-address=:8082
             - --containerd-socket=/run/containerd/containerd.sock
             - --node-name=$(NODE_NAME)
+            - --staging-dir=/var/lib/crema/staging
           env:
             - name: NODE_NAME
               valueFrom:
@@ -48,8 +49,13 @@ spec:
           volumeMounts:
             - name: containerd-sock
               mountPath: /run/containerd/containerd.sock
+            - name: staging
+              mountPath: /var/lib/crema/staging
       volumes:
         - name: containerd-sock
           hostPath:
             path: /run/containerd/containerd.sock
             type: Socket
+        - name: staging
+          emptyDir:
+            sizeLimit: 10Gi

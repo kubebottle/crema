@@ -23,12 +23,13 @@ import (
 )
 
 // SnapshotPhase represents the lifecycle phase of a WorkspaceSnapshot operation.
-// +kubebuilder:validation:Enum=Pending;Running;Succeeded;Failed
+// +kubebuilder:validation:Enum=Pending;Capturing;Captured;Succeeded;Failed
 type SnapshotPhase string
 
 const (
 	SnapshotPhasePending   SnapshotPhase = "Pending"
-	SnapshotPhaseRunning   SnapshotPhase = "Running"
+	SnapshotPhaseCapturing SnapshotPhase = "Capturing"
+	SnapshotPhaseCaptured  SnapshotPhase = "Captured"
 	SnapshotPhaseSucceeded SnapshotPhase = "Succeeded"
 	SnapshotPhaseFailed    SnapshotPhase = "Failed"
 
@@ -78,6 +79,18 @@ type WorkspaceSnapshotSpec struct {
 	// +optional
 	ParentImageRef string `json:"parentImageRef,omitempty"`
 
+	// BaseImageRef is the original base image reference used when Rebase is true.
+	// +optional
+	BaseImageRef string `json:"baseImageRef,omitempty"`
+
+	// BaseChainID is the containerd snapshot ChainID of the original base image.
+	// +optional
+	BaseChainID string `json:"baseChainID,omitempty"`
+
+	// Rebase requests a cumulative diff against BaseChainID when available locally.
+	// +optional
+	Rebase bool `json:"rebase,omitempty"`
+
 	// TargetSeq is the monotonic revision sequence assigned to this snapshot.
 	// +kubebuilder:validation:Minimum=1
 	TargetSeq int64 `json:"targetSeq"`
@@ -122,6 +135,15 @@ type WorkspaceSnapshotStatus struct {
 
 	// DiffSummary summarizes added/modified/deleted entries in the delta layer.
 	DiffSummary string `json:"diffSummary,omitempty"`
+
+	// StagingPath holds the node-local staged delta layer path written during Phase 1 (Capture).
+	StagingPath string `json:"stagingPath,omitempty"`
+
+	// BaseChainID reports the observed initial base image snapshot ChainID.
+	BaseChainID string `json:"baseChainID,omitempty"`
+
+	// Rebased reports whether this snapshot was computed against the base snapshot instead of its parent layer.
+	Rebased bool `json:"rebased,omitempty"`
 
 	// Message holds human-readable progress or error details.
 	Message string `json:"message,omitempty"`
