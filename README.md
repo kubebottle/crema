@@ -1,60 +1,111 @@
 <p align="center">
-  <img src="assets/crema-mascot.png" alt="crema mascot" width="220" />
+  <img src="assets/crema-mascot.png" alt="crema mascot" width="210" />
 </p>
 
-# crema
+<h1 align="center">crema</h1>
 
-[![Lint](https://github.com/kubebottle/crema/actions/workflows/lint.yml/badge.svg)](https://github.com/kubebottle/crema/actions/workflows/lint.yml)
-[![Tests](https://github.com/kubebottle/crema/actions/workflows/test.yml/badge.svg)](https://github.com/kubebottle/crema/actions/workflows/test.yml)
-[![E2E Tests](https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml/badge.svg)](https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml)
-[![Go](https://img.shields.io/github/go-mod/go-version/kubebottle/crema)](go.mod)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+<p align="center">
+  <em>Declarative, stateful GPU workspaces on Kubernetes — scale GPUs, release idle quota, and survive crashes without losing your container rootfs.</em>
+</p>
+
+<p align="center">
+  <a href="https://github.com/kubebottle/crema/actions/workflows/lint.yml"><img src="https://github.com/kubebottle/crema/actions/workflows/lint.yml/badge.svg" alt="Lint" /></a>
+  <a href="https://github.com/kubebottle/crema/actions/workflows/test.yml"><img src="https://github.com/kubebottle/crema/actions/workflows/test.yml/badge.svg" alt="Tests" /></a>
+  <a href="https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml"><img src="https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml/badge.svg" alt="E2E Tests" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/kubebottle/crema?style=flat-square" alt="Go" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-F5B95B?style=flat-square" alt="Apache-2.0" /></a>
+</p>
 
 > *Crema is the thin golden layer on top of an espresso — just like the thin writable filesystem layer sitting on top of a heavy GPU base image.*
 
-Declarative GPU Workspace management for Kubernetes.
+---
 
-## Demo Video
+## Demo (32s · 1080p)
 
-[![Watch the crema demo video](assets/demo/crema-poster.png)](assets/demo/crema-promo.mp4)
+<p align="center">
+  <a href="assets/demo/crema-promo.mp4">
+    <img src="assets/demo/crema-poster.png" alt="Watch the crema demo video" width="85%" />
+  </a>
+</p>
 
-Direct video link: [assets/demo/crema-promo.mp4](assets/demo/crema-promo.mp4)
+<p align="center">
+  <a href="https://github.com/kubebottle/crema/raw/main/assets/demo/crema-promo.mp4">▶ Watch Promo Video (32s · H.264/AAC)</a> ·
+  <a href="docs/DEMO.md">60-Second <code>kind</code> Demo &amp; Storyboard</a>
+</p>
 
-## Why
+---
 
-In GPU development environments, users routinely install Python packages, tweak dotfiles, and keep local tools in the container's root filesystem. On standard Kubernetes, changing GPU counts (e.g. `0 → 1 → 4` GPUs), suspending to release idle GPUs, or rescheduling a Pod wipes that writable layer clean.
+## The Problem
 
-**crema** bridges the gap between stateful dev machines and Kubernetes Pods:
+ML engineers treat GPU dev containers like stateful workstations: installing `pip`/`apt` packages, building custom CUDA extensions, and tweaking dotfiles in `/root` or `/usr/local`. On vanilla Kubernetes, Pods are ephemeral — resizing GPUs (`0 → 1 → 4`), stopping an idle workspace to free cluster quota, or recovering from an OOM crash wipes that writable overlay layer clean.
 
-- **Stateful GPU Scaling**: Stop your workspace to save its rootfs, change GPU allocation (`0 ↔ 1 ↔ 4`), and start again with all installed packages and dotfiles intact.
-- **Stop & Start (`spec.state`)**: Release expensive GPU resources when idle (`spec.state: Stopped`) and restart from the latest committed OCI image (`spec.state: Running`).
-- **Two-Phase Capture & Early GPU Release**: `crema-agent` stops the container, persists the filtered `zstd` delta locally (`Phase: Captured`), and signals the controller to delete the Pod immediately — releasing GPUs while Phase 2 publishes to the OCI registry in the background.
-- **Local Parent Loading & Periodic Rebase**: Phase 2 reads parent image layers directly from `containerd`'s local `ContentStore` before falling back to the remote registry. Setting `spec.rebaseInterval` periodically computes a cumulative diff against the original base snapshot so the OCI layer chain stays bounded at `base + 1`.
-- **Crash Salvage (Stop-then-Commit)**: Workspace Pods run with `RestartPolicy: Never` so OOM/crash exits preserve the writable layer for automatic `CrashRecovery` snapshotting instead of silently resetting the container.
-- **Zero Inbound Agent Ports**: Each node's `crema-agent` watches node-scoped `WorkspaceSnapshot` CRs directly over Kubernetes RBAC (no unauthenticated gRPC port), verifies Pod/Workspace ownership, derives `<repo>/<namespace>/<name>:rev-<seq>-<uid>` locally, filters runtime/mount/NVIDIA placeholders, and commits idempotently with platform-aware `ChainID` checks.
-- **Prometheus Observability**: First-class controller and node-agent metrics for phase transitions, snapshot outcomes, capture/publish latency histograms, delta layer sizes, rebases, and local parent cache hit rates — with optional `ServiceMonitor` manifests in the Helm chart.
-- **Pluggable `cuda-checkpoint` / CRIU Interface**: Optional `spec.checkpoint.mode` (`Filesystem` | `CUDACheckpoint` | `Auto`) implements NVIDIA's 4-step `cuda-checkpoint` + CRIU lock/checkpoint/dump protocol with automatic `unlock` rollback and clean `Auto` fallback to OCI delta capture on CPU-only/`kind` nodes.
-- **Unified Scheduling, Gang Multi-Replica & RDMA/IB**: Built-in decorators for **Kueue** (including `status.quotaState: Active → Released` + `QuotaReleased` event on `Stopped`), **KAI Scheduler**, and **Volcano** gang pod-groups; multi-replica headless Service DNS (`<ws>-headless`) with `CREMA_RANK`/`CREMA_WORLD_SIZE`/`CREMA_MASTER_ADDR`; and InfiniBand/RDMA resource, `IPC_LOCK`, Multus, and non-overwriting NCCL/UCX injection.
-- **Orthogonal Storage**: Rootfs environment deltas are persisted as incremental `zstd` OCI layers; large datasets, code, and model weights stay on PVCs (`spec.volumeClaimTemplates`).
-- **Kubernetes Native**: Uses standard `corev1.PodTemplateSpec` (supporting `/dev/shm` `emptyDir`, `runtimeClassName`, probes, and secrets), `containerd` `DiffService.Compare`, and standard OCI registries.
+**crema** keeps your container's rootfs delta as immutable, `zstd`-compressed OCI layers while keeping large datasets and model weights on standard PVCs — using `containerd`'s native `DiffService` and standard Kubernetes CRDs, with **zero runtime forks and zero inbound agent ports**.
 
-Inspired by [gpu-docker-api](https://github.com/mayooot/gpu-docker-api), redesigned for Kubernetes.
+## Key Capabilities
+
+- **Stateful GPU Scaling (`0 ↔ 1 ↔ 4` GPUs)**: Patch `spec.state: Stopped` to commit your rootfs delta, update `nvidia.com/gpu` limits, and set `spec.state: Running` with every package, dotfile, and deleted file (`.wh.*` whiteout) intact.
+- **Two-Phase Capture & Early GPU Release**: `crema-agent` stops the container, stages the filtered `zstd` delta on local disk (`Phase: Captured`), and lets the controller delete the Pod immediately — freeing GPUs and queue quota while Phase 2 uploads to the OCI registry asynchronously.
+- **Local Parent Loading & Periodic Rebase**: Phase 2 reads parent layers straight from `containerd`'s local `ContentStore` before falling back to remote pulls. Setting `spec.rebaseInterval` periodically squashes cumulative diffs back to `base + 1` so layer depth stays bounded.
+- **Automatic Crash Salvage**: Workspace Pods enforce `RestartPolicy: Never`, preserving the exited container's writable layer after OOM/crashes so `crema` automatically commits a `CrashRecovery` snapshot before recreating the Pod.
+- **Zero Inbound Agent Ports**: `crema-agent` watches node-scoped `WorkspaceSnapshot` CRs over Kubernetes RBAC, verifies Pod/Workspace ownership, derives `<repo>/<namespace>/<name>:rev-<seq>-<uid>` locally, and filters runtime/mount/NVIDIA driver artifacts.
+- **Kueue / KAI / Volcano Gang Scheduling & RDMA/IB**: Built-in decorators for **Kueue** (`status.quotaState: Active → Released` + `QuotaReleased` event on `Stopped`), **KAI Scheduler**, and **Volcano** pod-groups; multi-replica headless DNS (`<ws>-headless`, `CREMA_RANK`, `CREMA_WORLD_SIZE`, `CREMA_MASTER_ADDR`); and declarative **InfiniBand/RDMA** (`rdma/*`, `IPC_LOCK`, `hostIPC`, Multus, non-overwriting `NCCL_*`/`UCX_TLS`).
+- **Pluggable `cuda-checkpoint` / CRIU Interface**: Opt-in `spec.checkpoint.mode: CUDACheckpoint | Auto` implements NVIDIA's 4-step `cuda-checkpoint` + CRIU lock/checkpoint/dump protocol with automatic `unlock` rollback and clean `Auto` fallback to `Filesystem` mode on CPU/`kind` nodes.
+- **Production Packaging**: Helm chart (`charts/crema`), controller & agent Prometheus metrics with optional `ServiceMonitor`, and full CI (`Lint`, `envtest`, live `kind` E2E).
+
+---
 
 ## Architecture
 
-> See [docs/design.md](docs/design.md) for the full architecture, CRD specification, and state machine details.
+![crema architecture](assets/architecture.svg)
 
-![crema architecture: the controller reconciles Kubernetes resources, the node agent commits rootfs changes to an OCI registry, and containerd restores images while PVC data remains separate.](assets/architecture.svg)
+1. **Control Plane (`crema-controller-manager`)**: Reconciles `GPUWorkspace` desired state (`Running` / `Stopped`), PVCs, headless Services (for multi-replica gangs), scheduler/RDMA Pod decoration, and `WorkspaceSnapshot` orchestration.
+2. **Data Plane (`crema-agent` DaemonSet)**: Watches only `WorkspaceSnapshot` CRs labeled for its own node (`crema.kubebottle.io/node`). On `Stop` or `CrashRecovery`, it executes:
+   - **Phase 1 (`Capture`)**: `SIGTERM → SIGKILL`, `containerd` `DiffService.Compare` (or base rebase), tar filtering (removing OCI mounts and 0-byte NVIDIA placeholders), `zstd` staging to `emptyDir` (`sizeLimit: 10Gi`) with `Statfs` disk preflight → marks `Captured` so GPUs release immediately.
+   - **Phase 2 (`Publish`)**: Appends staged delta onto the local `ContentStore` parent (or remote fallback using merged registry + `imagePullSecrets` credentials) and pushes an immutable `@sha256:...` OCI image.
+3. **State Separation**:
+   - **Rootfs environment** → versioned OCI delta images (including `.wh.*` whiteouts).
+   - **Datasets / weights / code** → standard PVCs (`spec.volumeClaimTemplates`), untouched by snapshots.
+   - **Process & GPU VRAM state** → default `Filesystem` mode restarts processes on resume; opt-in `spec.checkpoint.mode: CUDACheckpoint | Auto` hooks NVIDIA `cuda-checkpoint` + CRIU where available.
 
-The controller owns **desired state**; the node agent captures **filesystem state** asynchronously via node-scoped `WorkspaceSnapshot` CRs (no inbound gRPC port). Before deleting a workspace Pod during `spec.state: Stopped`, `crema-agent` gracefully stops the container (`SIGTERM` → `SIGKILL` fallback) via `containerd`, extracts only the filtered writable delta layer, compresses it with `zstd`, and publishes an immutable OCI image (`@sha256:...`). When started again (`spec.state: Running`), `kubelet` pulls the saved image and starts a fresh Pod with soft node affinity toward the previous node.
+> Full CRD specification, state machine, security model, and physical-GPU validation checklist: [docs/design.md](docs/design.md).
 
-- **Rootfs state** lives in incremental OCI images (file-level diffs, including `.wh.*` whiteouts for deleted files).
-- **Persistent data** stays on PVCs and is not included in rootfs snapshots.
-- **Stop/start restarts processes by default** (`Filesystem` mode persists the filesystem environment, not RAM or CUDA contexts); opt-in `spec.checkpoint.mode: CUDACheckpoint | Auto` integrates NVIDIA `cuda-checkpoint` + CRIU for process/GPU state checkpointing where available on GPU nodes.
+---
+
+## How `crema` Compares
+
+| Dimension | **crema** | Vanilla `StatefulSet` + PVC | DevPod / Coder | Run:ai Workspaces | Cloud VMs (EC2 / Modal) |
+| --- | --- | --- | --- | --- | --- |
+| Preserves rootfs (`apt`/`pip`/dotfiles) across GPU resize | **Yes** (OCI `zstd` delta + whiteouts) | No (only PVC paths survive) | Partial (rebuilds or PVC hacks) | Partial (image commit or PVC) | Yes (disk image / snapshot) |
+| Releases GPUs & Kueue quota while `Stopped` | **Yes** (early Pod delete on `Captured`) | Manual scale-to-0 (loses rootfs) | Stops Pod (loses non-PVC rootfs) | Yes (proprietary platform) | Stop VM (cloud lock-in) |
+| Automatic OOM/crash rootfs salvage | **Yes** (`RestartPolicy: Never`) | No (kubelet resets container) | No | No | N/A |
+| Kueue / KAI / Volcano gang + InfiniBand/RDMA | **Built-in CRD fields** | Manual YAML boilerplate | Limited | KAI-only | N/A |
+| Kubernetes-native / open-source footprint | **Apache-2.0 · 2 binaries · zero inbound agent ports** | Native | Extra agent/SSH tunnel | Commercial control plane | Non-K8s |
+
+---
+
+## 60-Second Quickstart (Local `kind`, Zero Physical GPU)
+
+Prerequisites: `docker`, `kind`, `kubectl`, `go` (`1.23+`).
+
+```bash
+# 1. Spin up local kind cluster + in-cluster OCI registry + mock nvidia.com/gpu=4
+./hack/kind/setup.sh
+docker pull alpine:3.20
+docker tag alpine:3.20 127.0.0.1:5001/library/alpine:3.20
+docker push 127.0.0.1:5001/library/alpine:3.20
+
+# 2. Build and deploy crema-controller and crema-agent
+make kind-deploy
+
+# 3. Run the 60-second end-to-end demo (0 GPU -> mutate rootfs -> Stop -> 1 GPU -> verify)
+./hack/kind/demo-60s.sh
+```
+
+See [docs/DEMO.md](docs/DEMO.md) for the step-by-step terminal walkthrough and recording storyboard, and [config/samples/](config/samples/) for Kueue (`crema_v1alpha1_gpuworkspace_kueue_vllm.yaml`) and KAI 2-node Gang + InfiniBand (`crema_v1alpha1_gpuworkspace_kai_gang_ib.yaml`) manifests.
+
+---
 
 ## Install with Helm
-
-Install `crema` (CRDs, controller, node agent DaemonSet, RBAC, and metrics services) with the chart at [charts/crema](charts/crema):
 
 ```bash
 helm install crema ./charts/crema \
@@ -64,117 +115,36 @@ helm install crema ./charts/crema \
   --set serviceMonitor.enabled=true
 ```
 
-Key chart values:
-
 | Value | Default | Description |
 | --- | --- | --- |
-| `controller.image.repository` | `ghcr.io/kubebottle/crema-controller` | Controller image repository |
-| `controller.metrics.secure` | `true` | Serve controller `/metrics` over HTTPS with authn/authz (`:8443`) |
-| `agent.image.repository` | `ghcr.io/kubebottle/crema-agent` | Node agent image repository |
+| `controller.image.repository` | `ghcr.io/kubebottle/crema-controller` | Controller image |
+| `controller.metrics.secure` | `true` | HTTPS `/metrics` with authn/authz (`:8443`) |
+| `agent.image.repository` | `ghcr.io/kubebottle/crema-agent` | Node agent image |
 | `agent.metrics.port` | `8083` | Node agent HTTP `/metrics` port |
-| `serviceMonitor.enabled` | `false` | Create Prometheus Operator `ServiceMonitor` resources |
-| `defaultRegistry.enabled` | `false` | Create a default cluster-scoped `SnapshotRegistry` |
+| `serviceMonitor.enabled` | `false` | Create Prometheus Operator `ServiceMonitor`s |
+| `defaultRegistry.enabled` | `false` | Provision default cluster-scoped `SnapshotRegistry` |
 
 ## Observability (Prometheus Metrics)
 
-Both `crema-controller-manager` (default `:8443` HTTPS) and `crema-agent` (default `:8083` HTTP, configurable via `--metrics-bind-address`) export Prometheus metrics registered on `controller-runtime`'s global registry.
-
 | Component | Metric | Type | Labels | Description |
 | --- | --- | --- | --- | --- |
-| Controller | `crema_workspace_phase_transitions_total` | Counter | `from_phase`, `to_phase` | Total `GPUWorkspace` lifecycle phase transitions |
+| Controller | `crema_workspace_phase_transitions_total` | Counter | `from_phase`, `to_phase` | Lifecycle phase transitions |
 | Controller | `crema_workspace_snapshots_total` | Counter | `reason`, `result` | Snapshot outcomes (`succeeded`, `failed`, `cancelled`, `pod_lost`) |
-| Controller | `crema_workspace_rebases_total` | Counter | — | Total snapshots completed as a base rebase |
-| Controller | `crema_workspace_snapshot_seq` | Gauge | `namespace`, `workspace` | Latest committed snapshot sequence (removed on workspace deletion) |
-| Agent | `crema_agent_snapshot_duration_seconds` | Histogram | `phase`, `result` | Duration of `capture` and `publish` phases (`ok`, `error`) |
-| Agent | `crema_agent_snapshot_layer_bytes` | Histogram | — | Captured compressed delta layer size in bytes |
-| Agent | `crema_agent_snapshot_rebased_total` | Counter | — | Total captured snapshots rebased against the base snapshot |
-| Agent | `crema_agent_local_parent_hits_total` | Counter | `hit` | Publish operations by local `containerd` `ContentStore` parent hit (`true`, `false`) |
+| Controller | `crema_workspace_rebases_total` | Counter | — | Snapshots completed as a base rebase |
+| Controller | `crema_workspace_snapshot_seq` | Gauge | `namespace`, `workspace` | Latest committed revision (cleaned on delete) |
+| Agent | `crema_agent_snapshot_duration_seconds` | Histogram | `phase`, `result` | `capture` and `publish` latency (`ok`, `error`) |
+| Agent | `crema_agent_snapshot_layer_bytes` | Histogram | — | Compressed delta layer size in bytes |
+| Agent | `crema_agent_snapshot_rebased_total` | Counter | — | Captures rebased against base snapshot |
+| Agent | `crema_agent_local_parent_hits_total` | Counter | `hit` | Local `containerd` `ContentStore` parent hit rate |
 
-## Quickstart (Local `kind`, No Physical GPU Required)
+---
 
-This walkthrough runs `crema` locally on `kind` using an in-cluster OCI registry (`crema-registry:5000`) and a **simulated `nvidia.com/gpu` extended resource** on the worker node — **no physical GPU hardware is required**.
+## Roadmap (v0.3) & Contributing
 
-### Prerequisites
+- **v0.3 Roadmap**: Full OCI checkpoint bundle push/restore for `cuda-checkpoint`/CRIU on physical GPU nodes, `kubectl-crema` CLI plugin (`stop`/`start`/`resize`/`diff`), In-Place Pod Vertical Scaling for CPU/memory without stop-then-commit, and registry tag garbage collection.
+- Track progress or pick up a starter task in [Issues](https://github.com/kubebottle/crema/issues) (look for [`good first issue`](https://github.com/kubebottle/crema/labels/good%20first%20issue)).
 
-- `docker`, `kind`, `kubectl`, `go` (`1.23+`)
-
-### 1. Create `kind` Cluster + Local Registry + Mock GPU
-
-```bash
-# Starts registry:2 on 127.0.0.1:5001, creates kind cluster "crema-dev",
-# configures containerd plainHTTP mirror, patches nvidia.com/gpu=4 on worker,
-# and installs CRDs + default SnapshotRegistry.
-./hack/kind/setup.sh
-
-# Push a base image (alpine:3.20) to the local registry for offline-friendly testing
-docker pull alpine:3.20
-docker tag alpine:3.20 127.0.0.1:5001/library/alpine:3.20
-docker push 127.0.0.1:5001/library/alpine:3.20
-```
-
-### 2. Build & Deploy `crema-controller` and `crema-agent` from Source
-
-```bash
-make kind-deploy
-kubectl --context kind-crema-dev -n crema-system get pods
-```
-
-Wait until `crema-controller-manager` and `crema-agent` Pods are `1/1 Running`.
-
-### 3. Run the Demo Workspace (No Physical GPU)
-
-Apply [config/samples/crema_v1alpha1_gpuworkspace_kind_nogpu.yaml](config/samples/crema_v1alpha1_gpuworkspace_kind_nogpu.yaml) (starts with `nvidia.com/gpu: "0"`):
-
-```bash
-kubectl --context kind-crema-dev apply -f config/samples/crema_v1alpha1_gpuworkspace_kind_nogpu.yaml
-kubectl --context kind-crema-dev get gws demo-workspace -w
-```
-
-Once `PHASE` is `Running`, mutate the container rootfs (write a dotfile, install a tool, and delete `/etc/motd` from the base image to test OCI whiteout):
-
-```bash
-kubectl --context kind-crema-dev exec demo-workspace-ws -- sh -c '
-  echo "export CREMA_OK=1" > /root/.profile &&
-  printf "#!/bin/sh\necho CREMA_TOOL_OK\n" > /usr/local/bin/my-tool &&
-  chmod +x /usr/local/bin/my-tool &&
-  rm -f /etc/motd
-'
-```
-
-### 4. Stop, Scale `nvidia.com/gpu` `0 → 1`, and Start
-
-`crema` requires stopping before changing compute/GPU resources:
-
-```bash
-# 1) Stop to snapshot rootfs and release compute
-kubectl --context kind-crema-dev patch gws demo-workspace --type=merge -p '{"spec":{"state":"Stopped"}}'
-kubectl --context kind-crema-dev get gws demo-workspace -w
-# Wait for PHASE=Stopped, SEQ=1 (demo-workspace-ws Pod is deleted)
-
-# 2) Scale nvidia.com/gpu from 0 to 1 and start
-kubectl --context kind-crema-dev patch gws demo-workspace --type=json \
-  -p '[{"op":"replace","path":"/spec/state","value":"Running"},{"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu","value":"1"}]'
-kubectl --context kind-crema-dev get gws demo-workspace -w
-# Wait for PHASE=Running, SEQ=1
-```
-
-Verify that your tool, dotfile, and deleted `/etc/motd` all survived recreation on the GPU worker node:
-
-```bash
-kubectl --context kind-crema-dev exec demo-workspace-ws -- sh -c \
-  'my-tool && cat /root/.profile && test ! -e /etc/motd && echo WHITEOUT_OK'
-```
-
-### Clean Up
-
-```bash
-kubectl --context kind-crema-dev delete gws demo-workspace
-# Optional: kind delete cluster --name crema-dev && docker rm -f crema-registry
-```
-
-## Status
-
-🚀 **MVP Implemented & Verified** — `crema-controller`, `crema-agent`, `envtest` suite, and local `kind` E2E verified.
+Part of the [**kubebottle**](https://github.com/kubebottle) Kubernetes GPU infrastructure suite (`crema` · `badnode-guard` · `fake-dra-gpu`). Inspired by [gpu-docker-api](https://github.com/mayooot/gpu-docker-api).
 
 ## License
 
