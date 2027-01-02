@@ -12,8 +12,8 @@
   <a href="https://github.com/kubebottle/crema/actions/workflows/lint.yml"><img src="https://github.com/kubebottle/crema/actions/workflows/lint.yml/badge.svg" alt="Lint" /></a>
   <a href="https://github.com/kubebottle/crema/actions/workflows/test.yml"><img src="https://github.com/kubebottle/crema/actions/workflows/test.yml/badge.svg" alt="Tests" /></a>
   <a href="https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml"><img src="https://github.com/kubebottle/crema/actions/workflows/test-e2e.yml/badge.svg" alt="E2E Tests" /></a>
-  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/kubebottle/crema?style=flat-square" alt="Go" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-F5B95B?style=flat-square" alt="Apache-2.0" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/kubebottle/crema?style=flat-square&color=008EC4" alt="Go" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-00A3E0?style=flat-square" alt="Apache-2.0" /></a>
 </p>
 
 > *Crema is the thin golden layer on top of an espresso — just like the thin writable filesystem layer sitting on top of a heavy GPU base image.*
